@@ -1,0 +1,97 @@
+name: iOS unsigned ipa
+
+# Windows 上只能编到 klib；真正出 .app/.ipa 必须 macOS + Xcode。
+# 这条流水线跑完会在 artifact 里给一个**未签名**的 GoMusic.ipa，
+# 拿 Sideloadly / AltStore 用免费 Apple ID 自签就能装到真机（7 天有效期）。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "shared/**"
+      - "iosApp/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: 跑共享核心单测
+        run: ./gradlew :shared:jvmTest --no-daemon
+
+      - name: 编译 iOS 真机 + 模拟器 framework
+        run: |
+          ./gradlew :shared:linkReleaseFrameworkIosArm64 \
+                    :shared:linkReleaseFrameworkIosSimulatorArm64 \
+                    --no-daemon --stacktrace
+
+      - name: 组装 XCFramework
+        run: |
+          rm -rf iosApp/Frameworks
+          mkdir -p iosApp/Frameworks
+          xcodebuild -create-xcframework \
+            -framework shared/build/bin/iosArm64/releaseFramework/GoMusicCore.framework \
+            -framework shared/build/bin/iosSimulatorArm64/releaseFramework/GoMusicCore.framework \
+            -output iosApp/Frameworks/GoMusicCore.xcframework
+          ls -R iosApp/Frameworks | head -50
+
+      - name: 装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成 Xcode 工程
+        working-directory: iosApp
+        run: xcodegen generate
+
+      - name: 编 .app（不签名）
+        working-directory: iosApp
+        run: |
+          xcodebuild \
+            -project GoMusic.xcodeproj \
+            -scheme GoMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打未签名 ipa
+        run: |
+          APP_PATH=$(find iosApp/build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP_PATH"
+          rm -rf dist && mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist && zip -qry GoMusic-unsigned.ipa Payload
+          ls -lh GoMusic-unsigned.ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoMusic-unsigned-ipa
+          path: dist/GoMusic-unsigned.ipa
+          if-no-files-found: error
