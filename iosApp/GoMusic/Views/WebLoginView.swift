@@ -175,9 +175,13 @@ private struct LoginWebView: UIViewRepresentable {
                 completion([])
                 return
             }
-            store.getAllCookies { cookies in
+            store.getAllCookies { [weak self] cookies in
+                guard let self else {
+                    completion([])
+                    return
+                }
                 let matched = cookies.filter { cookie in
-                    spec.cookieUrls.contains { pattern in
+                    self.spec.cookieUrls.contains { pattern in
                         cookie.domain.contains(pattern) || pattern.contains(cookie.domain)
                     }
                 }

@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
-    static let backgroundSessionIdentifier = "com.gomusicdl.ios.bgdownload"
+    nonisolated static let backgroundSessionIdentifier = "com.gomusicdl.ios.bgdownload"
 
     @Published private(set) var tasks: [DownloadTaskDTO] = []
 
@@ -373,8 +373,9 @@ final class DownloadManager: NSObject, ObservableObject {
                         headers: [:]
                     )
                 )
-                let worker = Task { [weak self] in
-                    await self?.finalizeDownloadedFile(
+                let worker = Task<Void, Never> { [weak self] in
+                    guard let self else { return }
+                    await self.finalizeDownloadedFile(
                         taskId: taskId,
                         stagedRawURL: stagedCopy,
                         resolved: syntheticResolved
@@ -765,8 +766,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 return
             }
 
-            let finalizeWorker = Task { [weak self] in
-                await self?.finalizeDownloadedFile(
+            let finalizeWorker = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.finalizeDownloadedFile(
                     taskId: taskId,
                     stagedRawURL: stagedURL,
                     resolved: resolved
