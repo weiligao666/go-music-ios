@@ -112,7 +112,7 @@ class JSONObject internal constructor(
     }
 
     companion object {
-        val NULL: Any = object {
+        internal val NULL: Any = object {
             override fun toString(): String = "null"
         }
     }
