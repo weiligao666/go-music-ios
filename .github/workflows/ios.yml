@@ -40,7 +40,9 @@ jobs:
           restore-keys: gradle-${{ runner.os }}-
 
       - name: 跑共享核心单测
-        run: ./gradlew :shared:jvmTest --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :shared:jvmTest --no-daemon
 
       - name: 编译 iOS 真机 + 模拟器 framework
         run: |
