@@ -1,12 +1,14 @@
 import Foundation
 import UIKit
 
-/// iOS 后台下载队列管理器：
+/// iOS 后台下载队列管理器（对齐安卓 v1.8.7 / v1.8.8）：
 /// - 使用 `URLSessionConfiguration.background` 托管系统级后台下载，锁屏/切后台不断流；
-/// - 支持并发度控制（`maxConcurrentDownloads`）、仅 Wi-Fi 下载保护（`wifiOnlyDownload`）、已存在文件跳过（`skipExistingFiles`）；
+/// - 音质保护（v1.8.7）：默认拦截试听片段下载（除非开启 `allowPreviewDownload`），
+///   校验异常小包/假无损（`isSuspiciouslySmallFile`），主备 CDN (`backupUrls`) 自动切换重试，
+///   落盘记录真实 `resolvedBitrate` / `resolvedSource` / `qualityBadge`；
 /// - 自动复用「边听边存」完整缓存（已听完的歌点下载直接秒拷打标，零重复流量）；
-/// - 支持 `resumeData` 断点暂停与网络闪断续传，签名 URL 过期自动刷新重连；
-/// - 落盘后调用共享核心 `finalizeDownload` 完成咪咕 Z3D / 汽水 CENC 解密、真实格式嗅探、ID3/FLAC/M4A 封面歌词打标与外置 `.lrc` 导出，存入「文件」App 可见的 `Documents/Music/`。
+/// - 落盘后调用共享核心 `finalizeDownload` 完成咪咕 Z3D / 汽水 CENC 解密、真实格式嗅探、
+///   ID3/FLAC/M4A 封面与双语歌词打标及外置 `.lrc` 导出，并自动刷新 `LocalAudioStore`。
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
@@ -20,6 +22,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var activeURLTasks: [String: URLSessionDownloadTask] = [:]
     private var resolvingTasks: [String: Task<Void, Never>] = [:]
     private var retriedExpiredResumeIds: Set<String> = []
+    private var candidateUrlIndexByTask: [String: Int] = [:]
     private var backgroundCompletionHandlers: [String: () -> Void] = [:]
     private var lastProgressPersistTime: [String: TimeInterval] = [:]
     private var didBootstrap = false
@@ -69,7 +72,6 @@ final class DownloadManager: NSObject, ObservableObject {
         tasks = loaded.map { rebaseSandboxPathsIfNeeded($0) }
         persistHistory()
 
-        // 接管系统后台会话里仍在跑或刚完成的 URLSessionDownloadTask
         backgroundSession.getAllTasks { [weak self] urlTasks in
             Task { @MainActor in
                 guard let self else { return }
@@ -124,6 +126,7 @@ final class DownloadManager: NSObject, ObservableObject {
            FileManager.default.fileExists(atPath: match.path) {
             let nowMs = Self.nowMs()
             let fileURL = URL(fileURLWithPath: match.path)
+            let badge = core.formatQualityBadge(ext: match.ext, bitrateKbps: match.bitrate)
             let skippedTask = DownloadTaskDTO(
                 id: "dl_\(nowMs)_\(UUID().uuidString.prefix(6))",
                 song: song,
@@ -136,6 +139,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 savedUri: fileURL.absoluteString,
                 lyricPath: match.lyricPath,
                 ext: match.ext,
+                resolvedBitrate: match.bitrate,
+                resolvedSource: song.source,
+                qualityBadge: badge,
                 message: "本地已存在，可直接离线播放",
                 warning: "",
                 createdAt: nowMs
@@ -146,7 +152,6 @@ final class DownloadManager: NSObject, ObservableObject {
             return "\(song.name) 本地已存在，已跳过重复下载"
         }
 
-        // 若之前有同一首歌的失败/取消记录，复用该条目位置重排到顶部
         if let oldIdx = tasks.firstIndex(where: { $0.song.uniqueKey == song.uniqueKey && !$0.isPlayable }) {
             let oldId = tasks[oldIdx].id
             cleanupStagingFiles(for: oldId, keepResumeData: false)
@@ -166,6 +171,9 @@ final class DownloadManager: NSObject, ObservableObject {
             savedUri: "",
             lyricPath: "",
             ext: song.ext,
+            resolvedBitrate: song.bitrate,
+            resolvedSource: song.source,
+            qualityBadge: "",
             message: "等待开始",
             warning: "",
             createdAt: nowMs
@@ -219,6 +227,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let idx = tasks.firstIndex(where: { $0.id == taskId }) else { return }
         guard !tasks[idx].isActive else { return }
         retriedExpiredResumeIds.remove(taskId)
+        candidateUrlIndexByTask.removeValue(forKey: taskId)
         tasks[idx].status = DownloadStatusKind.queued.rawValue
         tasks[idx].warning = ""
         tasks[idx].message = hasResumeData(for: taskId) ? "准备断点续传…" : "重新排队中…"
@@ -232,6 +241,7 @@ final class DownloadManager: NSObject, ObservableObject {
             let kind = tasks[idx].statusKind
             if kind == .failed || kind == .cancelled {
                 retriedExpiredResumeIds.remove(tasks[idx].id)
+                candidateUrlIndexByTask.removeValue(forKey: tasks[idx].id)
                 tasks[idx].status = DownloadStatusKind.queued.rawValue
                 tasks[idx].warning = ""
                 tasks[idx].message = hasResumeData(for: tasks[idx].id) ? "准备断点续传…" : "重新排队中…"
@@ -257,17 +267,35 @@ final class DownloadManager: NSObject, ObservableObject {
             if !task.lyricPath.isEmpty {
                 try? FileManager.default.removeItem(atPath: task.lyricPath)
             }
+            LocalAudioStore.shared.refresh()
         }
         cleanupStagingFiles(for: taskId, keepResumeData: false)
+        candidateUrlIndexByTask.removeValue(forKey: taskId)
         tasks.removeAll { $0.id == taskId }
         persistHistory()
         pumpQueue()
+    }
+
+    /// 本地音频在「本地音频」标签被物理删除后，联动清理已完成的下载任务记录。
+    func purgeDeletedFiles(paths: Set<String>, keys: Set<String>) {
+        guard !paths.isEmpty || !keys.isEmpty else { return }
+        let before = tasks.count
+        tasks.removeAll { task in
+            guard !task.isActive else { return false }
+            if !task.savedPath.isEmpty && paths.contains(task.savedPath) { return true }
+            if task.isPlayable && keys.contains(task.song.uniqueKey) { return true }
+            return false
+        }
+        if tasks.count != before {
+            persistHistory()
+        }
     }
 
     func clearFinishedRecordOnly() {
         let finishedIds = tasks.filter { !$0.isActive }.map(\.id)
         for id in finishedIds {
             cleanupStagingFiles(for: id, keepResumeData: false)
+            candidateUrlIndexByTask.removeValue(forKey: id)
         }
         tasks.removeAll { !$0.isActive }
         persistHistory()
@@ -283,7 +311,6 @@ final class DownloadManager: NSObject, ObservableObject {
         let settings = (try? core.settings()) ?? [:]
         let wifiOnly = (settings["wifiOnlyDownload"] as? Bool) ?? false
         if wifiOnly && NetworkMonitor.shared.isCellular {
-            // 切到蜂窝网络且开启了仅 Wi-Fi 下载：自动断点暂停正在下载的网络任务
             let runningIds = Array(activeURLTasks.keys)
             for taskId in runningIds {
                 if let urlTask = activeURLTasks.removeValue(forKey: taskId) {
@@ -327,7 +354,6 @@ final class DownloadManager: NSObject, ObservableObject {
         guard currentRunning < maxConcurrent else { return }
 
         let availableSlots = maxConcurrent - currentRunning
-        // 按创建时间先进先出启动排队项
         let queuedIds = tasks
             .filter { $0.statusKind == .queued }
             .sorted { $0.createdAt < $1.createdAt }
@@ -343,7 +369,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let idx = tasks.firstIndex(where: { $0.id == taskId }) else { return }
         let taskSnapshot = tasks[idx]
 
-        // 1) 优先检查「边听边存」是否已缓存了该曲目的完整文件（零重复下载）
+        // 1) 优先检查「边听边存」是否已缓存该曲目完整文件（零重复下载）
         if let cacheHit = AudioCacheStore.shared.findCompleteFile(
             songKey: taskSnapshot.song.uniqueKey,
             qualityId: taskSnapshot.requestedQuality,
@@ -370,6 +396,7 @@ final class DownloadManager: NSObject, ObservableObject {
                         encryptedMode: "",
                         decryptKey: "",
                         preview: false,
+                        backupUrls: [],
                         headers: [:]
                     )
                 )
@@ -384,11 +411,11 @@ final class DownloadManager: NSObject, ObservableObject {
                 resolvingTasks[taskId] = worker
                 return
             } catch {
-                // 若复制失败则继续走正常网络下载
+                // 若复制失败则走在线下载
             }
         }
 
-        // 2) 若磁盘上有上次暂停/断网留下的 resumeData 与 resolved 元数据，直接走断点续传
+        // 2) 若磁盘上有上次暂停/断网留下的 resumeData 与 resolved 元数据，直接断点续传
         if let resumeData = loadResumeData(for: taskId),
            loadResolvedMeta(for: taskId) != nil {
             try? FileManager.default.removeItem(at: resumeFileURL(for: taskId))
@@ -403,13 +430,15 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
 
-        // 3) 在线解析流地址并创建后台 URLSessionDownloadTask
+        // 3) 在线解析流地址（自动跨源升无损 + 音质保护 + 主备 CDN）
         tasks[idx].status = DownloadStatusKind.resolving.rawValue
-        tasks[idx].message = "正在解析下载源…"
+        tasks[idx].message = "正在跨源解析最高音质…"
         persistHistory()
 
         let autoSwitch = (settings["autoSwitchSource"] as? Bool) ?? true
+        let allowPreview = (settings["allowPreviewDownload"] as? Bool) ?? false
         let forceRefresh = retriedExpiredResumeIds.contains(taskId)
+
         let worker = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -427,31 +456,36 @@ final class DownloadManager: NSObject, ObservableObject {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                guard let remoteURL = URL(string: resolved.stream.url) else {
-                    self.markFailed(taskId: taskId, reason: "下载流地址格式无效")
+
+                // v1.8.7 试听下载保护
+                if resolved.stream.isPreview && !allowPreview {
+                    self.markFailed(
+                        taskId: taskId,
+                        reason: "仅解析到试听片段，已拦截保存（可在设置中开启「允许下载试听片段」）"
+                    )
                     return
                 }
 
-                self.saveResolvedMeta(resolved, for: taskId)
-                var request = URLRequest(url: remoteURL)
-                request.httpMethod = "GET"
-                for (key, value) in resolved.stream.headers {
-                    request.setValue(value, forHTTPHeaderField: key)
+                // HLS 流无法直接以单文件 downloadTask 落盘，优先使用非 m3u8 备链（如 TED MP3 音频兜底）
+                let usableUrls = resolved.stream.candidateUrls.filter { !$0.lowercased().contains(".m3u8") }
+                guard let firstUrlStr = usableUrls.first ?? resolved.stream.candidateUrls.first,
+                      URL(string: firstUrlStr) != nil else {
+                    self.markFailed(taskId: taskId, reason: "下载流地址格式无效")
+                    return
+                }
+                if firstUrlStr.lowercased().contains(".m3u8") {
+                    self.markFailed(taskId: taskId, reason: "该单集当前仅提供 HLS 流媒体，支持在线播放，暂不支持离线单文件下载")
+                    return
                 }
 
-                self.updateTask(id: taskId) { item in
-                    item.status = DownloadStatusKind.downloading.rawValue
-                    item.ext = resolved.stream.ext
-                    if resolved.stream.size > 0 {
-                        item.totalBytes = resolved.stream.size
-                    }
-                    item.message = resolved.stream.isPreview ? "试听片段下载中…" : "下载中…"
-                }
+                // 将可用的非 m3u8 列表写回 resolvedMeta 供备链切换
+                var normalized = resolved
+                normalized.stream.url = firstUrlStr
+                normalized.stream.backupUrls = Array(usableUrls.dropFirst())
+                self.saveResolvedMeta(normalized, for: taskId)
+                self.candidateUrlIndexByTask[taskId] = 0
 
-                let dlTask = self.backgroundSession.downloadTask(with: request)
-                dlTask.taskDescription = taskId
-                self.activeURLTasks[taskId] = dlTask
-                dlTask.resume()
+                self.startBackgroundDownload(taskId: taskId, resolved: normalized, urlIndex: 0)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.markFailed(taskId: taskId, reason: error.localizedDescription)
@@ -460,7 +494,69 @@ final class DownloadManager: NSObject, ObservableObject {
         resolvingTasks[taskId] = worker
     }
 
-    // MARK: - 落盘后解密、打标、导出 LRC
+    private func startBackgroundDownload(taskId: String, resolved: ResolvedTrackDTO, urlIndex: Int) {
+        let candidates = resolved.stream.candidateUrls
+        guard urlIndex >= 0, urlIndex < candidates.count, let remoteURL = URL(string: candidates[urlIndex]) else {
+            markFailed(taskId: taskId, reason: "无可用 CDN 下载节点")
+            return
+        }
+        candidateUrlIndexByTask[taskId] = urlIndex
+
+        var request = URLRequest(url: remoteURL)
+        request.httpMethod = "GET"
+        for (key, value) in resolved.stream.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let badge = core.formatQualityBadge(ext: resolved.stream.ext, bitrateKbps: resolved.stream.bitrate)
+        updateTask(id: taskId) { item in
+            item.status = DownloadStatusKind.downloading.rawValue
+            item.ext = resolved.stream.ext
+            item.resolvedBitrate = resolved.stream.bitrate
+            item.resolvedSource = resolved.song.source
+            item.qualityBadge = badge
+            if resolved.stream.size > 0 {
+                item.totalBytes = resolved.stream.size
+            }
+            if urlIndex > 0 {
+                item.message = "主节点不可用，已切换备用节点(\(urlIndex + 1)/\(candidates.count))下载…"
+            } else {
+                item.message = resolved.stream.isPreview ? "试听片段下载中…" : "下载中…"
+            }
+        }
+
+        let dlTask = backgroundSession.downloadTask(with: request)
+        dlTask.taskDescription = taskId
+        activeURLTasks[taskId] = dlTask
+        dlTask.resume()
+    }
+
+    /// 尝试切换下一个备用 CDN 节点；返回 true 表示已发起切节点重试
+    private func tryNextCdnOrRefresh(taskId: String, reason: String) -> Bool {
+        if let resolved = loadResolvedMeta(for: taskId) {
+            let candidates = resolved.stream.candidateUrls
+            let nextIdx = (candidateUrlIndexByTask[taskId] ?? 0) + 1
+            if nextIdx < candidates.count {
+                try? FileManager.default.removeItem(at: resumeFileURL(for: taskId))
+                startBackgroundDownload(taskId: taskId, resolved: resolved, urlIndex: nextIdx)
+                return true
+            }
+        }
+        if !retriedExpiredResumeIds.contains(taskId) {
+            retriedExpiredResumeIds.insert(taskId)
+            candidateUrlIndexByTask.removeValue(forKey: taskId)
+            cleanupStagingFiles(for: taskId, keepResumeData: false)
+            updateTask(id: taskId) { item in
+                item.status = DownloadStatusKind.queued.rawValue
+                item.message = "\(reason)，正在刷新直链重试…"
+            }
+            pumpQueue()
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 落盘后校验、解密、打标、导出双语 LRC
 
     private func finalizeDownloadedFile(
         taskId: String,
@@ -474,6 +570,23 @@ final class DownloadManager: NSObject, ObservableObject {
         }
 
         guard let currentTask = tasks.first(where: { $0.id == taskId }) else { return }
+
+        // v1.8.7 异常小文件 / 假无损损坏包拦截
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: stagedRawURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let durationSec = currentTask.song.duration >= 10_000 ? currentTask.song.duration / 1000 : currentTask.song.duration
+        if core.isSuspiciouslySmallFile(
+            fileBytes: fileSize,
+            ext: resolved.stream.ext,
+            expectedDurationSec: durationSec,
+            isPreview: resolved.stream.isPreview
+        ) {
+            if tryNextCdnOrRefresh(taskId: taskId, reason: "下载包体异常偏小(\(fileSize / 1024)KB)") {
+                return
+            }
+            markFailed(taskId: taskId, reason: "下载音频包体异常偏小(\(fileSize / 1024)KB)，疑似损坏或无效文件，已拦截保存")
+            return
+        }
+
         let settings = (try? core.settings()) ?? [:]
         let embedMetadata = (settings["embedMetadata"] as? Bool) ?? true
         let exportLyricsLrc = (settings["exportLyricsLrc"] as? Bool) ?? true
@@ -483,15 +596,18 @@ final class DownloadManager: NSObject, ObservableObject {
                 ? DownloadStatusKind.decrypting.rawValue
                 : DownloadStatusKind.tagging.rawValue
             item.progress = 0.94
-            item.message = resolved.stream.isEncrypted ? "正在解密音频容器…" : "正在写入封面与标签…"
+            item.message = resolved.stream.isEncrypted ? "正在解密音频容器…" : "正在写入封面与双语标签…"
         }
 
         var warnings: [String] = []
         if resolved.stream.isPreview {
             warnings.append("音源仅返回试听片段")
         }
+        if resolved.song.source != currentTask.song.source {
+            warnings.append("已自动跨源至 \(resolved.song.source.uppercased()) 提升音质")
+        }
 
-        // 并发拉取歌词与高清封面（失败不阻断音频文件保存，仅记录 warning）
+        // 拉取完整双语歌词（含自动英译中）
         var lyricsRawLrc = ""
         if embedMetadata || exportLyricsLrc {
             do {
@@ -553,8 +669,10 @@ final class DownloadManager: NSObject, ObservableObject {
 
             let finalURL = URL(fileURLWithPath: finalized.path)
             let warningText = warnings.joined(separator: "；")
+            let badge = core.formatQualityBadge(ext: finalized.ext, bitrateKbps: resolved.stream.bitrate)
             cleanupStagingFiles(for: taskId, keepResumeData: false)
             retriedExpiredResumeIds.remove(taskId)
+            candidateUrlIndexByTask.removeValue(forKey: taskId)
 
             updateTask(id: taskId) { item in
                 item.status = warnings.isEmpty
@@ -567,9 +685,13 @@ final class DownloadManager: NSObject, ObservableObject {
                 item.savedUri = finalURL.absoluteString
                 item.lyricPath = finalized.lyricPath
                 item.ext = finalized.ext
+                item.resolvedBitrate = resolved.stream.bitrate
+                item.resolvedSource = resolved.song.source
+                item.qualityBadge = badge
                 item.warning = warningText
-                item.message = "已保存至「文件 → Go Music/Music」(\(finalized.ext.uppercased()))"
+                item.message = "已保存至「文件 → Go Music/Music」(\(badge.isEmpty ? finalized.ext.uppercased() : badge))"
             }
+            LocalAudioStore.shared.refresh()
         } catch {
             markFailed(taskId: taskId, reason: "解密或打标失败：\(error.localizedDescription)")
         }
@@ -701,7 +823,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
     ) {
         guard let taskId = downloadTask.taskDescription, !taskId.isEmpty else { return }
 
-        // 必须在回调返回前同步移走临时文件，否则 URLSession 返回后会立即清理 location
         let fm = FileManager.default
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -714,16 +835,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             try? fm.removeItem(at: location)
             Task { @MainActor in
                 self.activeURLTasks.removeValue(forKey: taskId)
-                // 若是断点续传因签名链接过期返回 403/410，自动清理过期 resumeData 并重解析一次新直链
-                if !self.retriedExpiredResumeIds.contains(taskId) {
-                    self.retriedExpiredResumeIds.insert(taskId)
-                    self.cleanupStagingFiles(for: taskId, keepResumeData: false)
-                    self.updateTask(id: taskId) { item in
-                        item.status = DownloadStatusKind.queued.rawValue
-                        item.message = "下载链接已过期，正在刷新直链重试…"
-                    }
-                    self.pumpQueue()
-                } else {
+                if !self.tryNextCdnOrRefresh(taskId: taskId, reason: "节点返回 HTTP \(httpStatus)") {
                     self.markFailed(taskId: taskId, reason: "下载服务器返回 HTTP \(httpStatus)")
                 }
             }
@@ -753,11 +865,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     stream: StreamDTO(
                         url: "",
                         ext: taskItem.ext.isEmpty ? "mp3" : taskItem.ext,
-                        bitrate: taskItem.song.bitrate,
+                        bitrate: taskItem.resolvedBitrate > 0 ? taskItem.resolvedBitrate : taskItem.song.bitrate,
                         size: taskItem.totalBytes,
                         encryptedMode: "",
                         decryptKey: "",
                         preview: false,
+                        backupUrls: [],
                         headers: [:]
                     )
                 )
@@ -784,7 +897,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
               !taskId.isEmpty else { return }
 
         let nsError = error as NSError
-        // 用户主动调用 pause (cancel byProducingResumeData) 时会走 NSURLErrorCancelled，已在 pause 回调中更新状态
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
             return
         }
@@ -798,9 +910,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 self.saveResumeData(extractedResume, for: taskId)
                 self.updateTask(id: taskId) { item in
                     item.status = DownloadStatusKind.failed.rawValue
-                    item.message = "网络中断，已保存断点（点击重试继续）：\(nsError.localizedDescription)"
+                    item.message = "网络中断，已保存断点（点击续传继续）：\(nsError.localizedDescription)"
                 }
-            } else {
+            } else if !self.tryNextCdnOrRefresh(taskId: taskId, reason: "节点连接失败") {
                 self.markFailed(taskId: taskId, reason: nsError.localizedDescription)
             }
             self.pumpQueue()

@@ -52,7 +52,11 @@ final class MusicCore: @unchecked Sendable {
         try Bridge.optionalArray(bridge.qualitiesJson(), as: QualityDTO.self)
     }
 
-    // MARK: - 设置（保持原始字典，避免为 40 多个字段建一次模型）
+    func sortOrders() throws -> [SortOrderDTO] {
+        try Bridge.optionalArray(bridge.sortOrdersJson(), as: SortOrderDTO.self)
+    }
+
+    // MARK: - 设置
 
     func settings() throws -> [String: Any] {
         try Bridge.settingsDictionary(bridge.settingsJson())
@@ -110,7 +114,7 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.optionalArray(raw, as: PlaylistDTO.self)
     }
 
-    // MARK: - 详情 / 榜单
+    // MARK: - 详情 / 榜单 / 播客
 
     func playlistDetail(sourceId: String, playlistId: String) async throws -> PlaylistDetailDTO? {
         let raw: String = try await kotlinAwait { completion in
@@ -172,7 +176,17 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.optionalArray(raw, as: PlaylistDTO.self)
     }
 
-    // MARK: - 播放地址与歌词
+    func prewarmPodcasts(count: Int = 3) async {
+        do {
+            let _: String = try await kotlinAwait { completion in
+                self.bridge.prewarmPodcastsJson(count: Int32(count), completionHandler: completion)
+            }
+        } catch {
+            // 预热失败静默忽略
+        }
+    }
+
+    // MARK: - 播放地址 / 双语歌词 / 调词
 
     func resolveStream(song: SongDTO, qualityId: String, allowCrossSource: Bool = true, forceRefresh: Bool = false) async throws -> ResolvedTrackDTO? {
         let songJson = try Self.jsonString(song)
@@ -196,6 +210,26 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.decode(raw, as: LyricsDTO.self)
     }
 
+    func lyricsFast(song: SongDTO) async throws -> LyricsDTO {
+        let songJson = try Self.jsonString(song)
+        let raw: String = try await kotlinAwait { completion in
+            self.bridge.lyricsFastJson(songJson: songJson, completionHandler: completion)
+        }
+        return try Bridge.decode(raw, as: LyricsDTO.self)
+    }
+
+    func translateLyrics(_ lyrics: LyricsDTO, cacheId: String) async throws -> LyricsDTO {
+        let rawLyrics = try Self.jsonString(lyrics)
+        let raw: String = try await kotlinAwait { completion in
+            self.bridge.translateLyricsJson(
+                rawLyricsJson: rawLyrics,
+                cacheId: cacheId,
+                completionHandler: completion
+            )
+        }
+        return try Bridge.decode(raw, as: LyricsDTO.self)
+    }
+
     func lyricCandidates(keyword: String, limitPerSource: Int = 8) async throws -> [SongDTO] {
         let raw: String = try await kotlinAwait { completion in
             self.bridge.searchLyricCandidatesJson(
@@ -205,6 +239,24 @@ final class MusicCore: @unchecked Sendable {
             )
         }
         return try Bridge.optionalArray(raw, as: SongDTO.self)
+    }
+
+    func lyricOffsetInfo(songKey: String) throws -> LyricOffsetInfoDTO {
+        try Bridge.decode(bridge.lyricOffsetMsJson(songKey: songKey), as: LyricOffsetInfoDTO.self)
+    }
+
+    func setLyricOffsetMs(songKey: String, offsetMs: Int64) throws {
+        _ = try Bridge.payload(bridge.setLyricOffsetMs(songKey: songKey, offsetMs: offsetMs))
+    }
+
+    func setLyricOverride(songKey: String, targetSong: SongDTO) throws {
+        _ = try Bridge.payload(
+            bridge.setLyricOverrideJson(songKey: songKey, targetSongJson: try Self.jsonString(targetSong))
+        )
+    }
+
+    func clearLyricOverride(songKey: String) throws {
+        _ = try Bridge.payload(bridge.clearLyricOverride(songKey: songKey))
     }
 
     func heartSongs(seed: SongDTO, excluded: [SongDTO], limit: Int = 20) async throws -> [SongDTO] {
@@ -221,7 +273,7 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.optionalArray(raw, as: SongDTO.self)
     }
 
-    // MARK: - 链接解析
+    // MARK: - 链接解析 & RSS 订阅
 
     func parseLink(_ raw: String) async throws -> ParsedLinkDTO? {
         let text: String = try await kotlinAwait { completion in
@@ -239,6 +291,33 @@ final class MusicCore: @unchecked Sendable {
             )
         }
         return try Bridge.decodeOptional(text, as: PlaylistDetailDTO.self)
+    }
+
+    func bindPlaylistFromLink(_ raw: String, preferredSource: String = "") async throws -> PlaylistDetailDTO? {
+        let text: String = try await kotlinAwait { completion in
+            self.bridge.bindPlaylistFromLinkJson(
+                rawInput: raw,
+                preferredSourceId: preferredSource,
+                completionHandler: completion
+            )
+        }
+        return try Bridge.decodeOptional(text, as: PlaylistDetailDTO.self)
+    }
+
+    func boundPlaylists() throws -> [PlaylistDTO] {
+        try Bridge.optionalArray(bridge.boundPlaylistsJson(), as: PlaylistDTO.self)
+    }
+
+    @discardableResult
+    func addBoundPlaylist(_ playlist: PlaylistDTO) throws -> [PlaylistDTO] {
+        let raw = bridge.addBoundPlaylistJson(playlistJson: try Self.jsonString(playlist))
+        return try Bridge.optionalArray(raw, as: PlaylistDTO.self)
+    }
+
+    @discardableResult
+    func removeBoundPlaylist(sourceId: String, playlistId: String) throws -> [PlaylistDTO] {
+        let raw = bridge.removeBoundPlaylistJson(sourceId: sourceId, playlistId: playlistId)
+        return try Bridge.optionalArray(raw, as: PlaylistDTO.self)
     }
 
     // MARK: - 登录
@@ -294,6 +373,21 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.decode(raw, as: FavoriteToggleDTO.self)
     }
 
+    func addFavoritesBatch(songs: [SongDTO]) throws -> Int {
+        let dict = try Bridge.payload(bridge.addFavoritesBatchJson(songsJson: try Self.jsonArray(songs))) as? [String: Any]
+        return (dict?["added"] as? Int) ?? 0
+    }
+
+    func removeFavoritesBatch(songKeys: [String]) throws -> Int {
+        let dict = try Bridge.payload(bridge.removeFavoritesBatchJson(songKeysJson: Self.jsonStringArray(songKeys))) as? [String: Any]
+        return (dict?["removed"] as? Int) ?? 0
+    }
+
+    func reorderFavorites(songs: [SongDTO]) throws -> [SongDTO] {
+        let raw = bridge.reorderFavoritesJson(songsJson: try Self.jsonArray(songs))
+        return try Bridge.optionalArray(raw, as: SongDTO.self)
+    }
+
     func isFavorite(song: SongDTO) throws -> Bool {
         let dict = try Bridge.payload(bridge.isFavoriteJson(songJson: try Self.jsonString(song))) as? [String: Any]
         return (dict?["favorite"] as? Bool) ?? false
@@ -320,6 +414,10 @@ final class MusicCore: @unchecked Sendable {
         return try Bridge.decode(raw, as: CollectionDTO.self)
     }
 
+    func renameCollection(collectionId: Int64, newName: String) throws {
+        _ = try Bridge.payload(bridge.renameCollection(collectionId: collectionId, newName: newName))
+    }
+
     func addSongsToCollection(collectionId: Int64, songs: [SongDTO]) throws -> Int {
         let dict = try Bridge.payload(
             bridge.addSongsToCollectionJson(collectionId: collectionId, songsJson: try Self.jsonArray(songs))
@@ -331,6 +429,18 @@ final class MusicCore: @unchecked Sendable {
         _ = try Bridge.payload(
             bridge.removeSongFromCollection(collectionId: collectionId, songKey: songKey)
         )
+    }
+
+    func removeSongsFromCollection(collectionId: Int64, songKeys: [String]) throws -> Int {
+        let dict = try Bridge.payload(
+            bridge.removeSongsFromCollectionJson(collectionId: collectionId, songKeysJson: Self.jsonStringArray(songKeys))
+        ) as? [String: Any]
+        return (dict?["removed"] as? Int) ?? 0
+    }
+
+    func reorderCollectionSongs(collectionId: Int64, songs: [SongDTO]) throws -> [SongDTO] {
+        let raw = bridge.reorderCollectionSongsJson(collectionId: collectionId, songsJson: try Self.jsonArray(songs))
+        return try Bridge.optionalArray(raw, as: SongDTO.self)
     }
 
     func deleteCollection(collectionId: Int64) throws {
@@ -351,7 +461,127 @@ final class MusicCore: @unchecked Sendable {
         _ = try Bridge.payload(bridge.clearSearchHistory())
     }
 
-    // MARK: - 下载 / 打标 / 离线匹配
+    // MARK: - 播放队列持久化与独立排序 / 调序 / 裁剪
+
+    func loadPlaybackState() throws -> SavedPlaybackStateDTO {
+        try Bridge.decode(bridge.loadPlaybackStateJson(), as: SavedPlaybackStateDTO.self)
+    }
+
+    func savePlaybackState(
+        queue: [SongDTO],
+        currentIndex: Int,
+        positionMs: Int64,
+        playMode: String,
+        playbackSpeed: Double
+    ) throws {
+        let queueJson = try Self.jsonArray(queue)
+        _ = try Bridge.payload(
+            bridge.savePlaybackStateJson(
+                queueJson: queueJson,
+                currentIndex: Int32(currentIndex),
+                positionMs: positionMs,
+                playMode: playMode,
+                playbackSpeed: playbackSpeed
+            )
+        )
+    }
+
+    func savePlaybackPosition(songKey: String, positionMs: Int64) throws {
+        _ = try Bridge.payload(bridge.savePlaybackPosition(songKey: songKey, positionMs: positionMs))
+    }
+
+    func sortQueue(queue: [SongDTO], currentIndex: Int, orderId: String) throws -> QueueMutationDTO {
+        let raw = bridge.sortQueueJson(
+            queueJson: try Self.jsonArray(queue),
+            currentIndex: Int32(currentIndex),
+            orderId: orderId
+        )
+        return try Bridge.decode(raw, as: QueueMutationDTO.self)
+    }
+
+    func moveQueueItem(queue: [SongDTO], currentIndex: Int, fromIndex: Int, toIndex: Int) throws -> QueueMutationDTO {
+        let raw = bridge.moveQueueItemJson(
+            queueJson: try Self.jsonArray(queue),
+            currentIndex: Int32(currentIndex),
+            fromIndex: Int32(fromIndex),
+            toIndex: Int32(toIndex)
+        )
+        return try Bridge.decode(raw, as: QueueMutationDTO.self)
+    }
+
+    func pruneQueue(
+        queue: [SongDTO],
+        currentIndex: Int,
+        currentSong: SongDTO?,
+        removeKeys: Set<String>
+    ) throws -> PrunedQueueDTO {
+        let currentJson = try currentSong.map { try Self.jsonString($0) } ?? ""
+        let raw = bridge.pruneQueueJson(
+            queueJson: try Self.jsonArray(queue),
+            currentIndex: Int32(currentIndex),
+            currentSongJson: currentJson,
+            removeKeysJson: Self.jsonStringArray(Array(removeKeys))
+        )
+        return try Bridge.decode(raw, as: PrunedQueueDTO.self)
+    }
+
+    func sortSongs(_ songs: [SongDTO], orderId: String) throws -> [SongDTO] {
+        let raw = bridge.sortSongsJson(songsJson: try Self.jsonArray(songs), orderId: orderId)
+        return try Bridge.optionalArray(raw, as: SongDTO.self)
+    }
+
+    func filterSongs(_ songs: [SongDTO], query: String) throws -> [SongDTO] {
+        let raw = bridge.filterSongsJson(songsJson: try Self.jsonArray(songs), query: query)
+        return try Bridge.optionalArray(raw, as: SongDTO.self)
+    }
+
+    // MARK: - 下载 / 打标 / 音质守卫 / 本地音频管理
+
+    func isSuspiciouslySmallFile(
+        fileBytes: Int64,
+        ext: String,
+        expectedDurationSec: Int,
+        isPreview: Bool
+    ) -> Bool {
+        let raw = bridge.checkDownloadFileGuardJson(
+            fileBytes: fileBytes,
+            ext: ext,
+            expectedDurationSec: Int32(expectedDurationSec),
+            isPreview: isPreview
+        )
+        let dict = (try? Bridge.payload(raw)) as? [String: Any]
+        return (dict?["suspicious"] as? Bool) ?? false
+    }
+
+    func formatQualityBadge(ext: String, bitrateKbps: Int) -> String {
+        let raw = bridge.formatQualityBadge(ext: ext, bitrateKbps: Int32(bitrateKbps))
+        return (try? Bridge.optionalString(raw)) ?? ext.uppercased()
+    }
+
+    func scanLocalAudio(searchDirs: [String]? = nil) throws -> [SongDTO] {
+        let dirs = searchDirs ?? offlineSearchDirectories
+        let raw = bridge.scanLocalAudioJson(searchDirsJson: Self.jsonStringArray(dirs))
+        return try Bridge.optionalArray(raw, as: SongDTO.self)
+    }
+
+    func buildLocalDeleteConfirmMessage(songs: [SongDTO]) -> String {
+        let fallback = songs.count == 1
+            ? "确定永久删除本地音频「\(songs[0].name)」吗？"
+            : "确定永久删除选中的 \(songs.count) 首本地音频吗？"
+        guard let json = try? Self.jsonArray(songs) else { return fallback }
+        let raw = bridge.buildLocalDeleteConfirmMessage(songsJson: json)
+        return (try? Bridge.optionalString(raw)) ?? fallback
+    }
+
+    func deleteLocalSongs(songs: [SongDTO]) throws -> LocalDeleteResultDTO {
+        let raw = bridge.deleteLocalSongsJson(songsJson: try Self.jsonArray(songs))
+        return try Bridge.decode(raw, as: LocalDeleteResultDTO.self)
+    }
+
+    func purgeDeletedSongs(songKeys: Set<String>) throws {
+        guard !songKeys.isEmpty else { return }
+        _ = try Bridge.payload(bridge.purgeDeletedSongsJson(songKeysJson: Self.jsonStringArray(Array(songKeys))))
+    }
 
     func decryptAndTag(rawPath: String, finalPath: String, stream: StreamDTO, song: SongDTO, lyrics: String, embedTags: Bool) async throws -> String {
         let streamJson = try Self.jsonString(stream)
@@ -439,7 +669,7 @@ final class MusicCore: @unchecked Sendable {
 
     // MARK: - 备份
 
-    func exportBackup(includeSensitive: Bool, appVersion: String = "1.0.0-ios") throws -> String {
+    func exportBackup(includeSensitive: Bool, appVersion: String = "1.8.9-ios") throws -> String {
         try Bridge.optionalString(bridge.exportBackupJson(includeSensitive: includeSensitive, appVersion: appVersion)) ?? ""
     }
 
@@ -459,7 +689,7 @@ final class MusicCore: @unchecked Sendable {
     func webDavUpload(includeSensitive: Bool) async throws -> String {
         let text: String = try await kotlinAwait { completion in
             self.bridge.webDavUploadJson(
-                appVersion: "1.0.0-ios",
+                appVersion: "1.8.9-ios",
                 includeSensitive: includeSensitive,
                 completionHandler: completion
             )
@@ -494,6 +724,13 @@ final class MusicCore: @unchecked Sendable {
 
     func addLocalListenSeconds(_ seconds: Int64, sourceId: String) throws {
         _ = try Bridge.payload(bridge.addLocalListenSeconds(seconds: seconds, sourceId: sourceId))
+    }
+
+    func setManualPlatformListenSeconds(sourceId: String, manualSeconds: Int64) throws -> [String: Any] {
+        guard let payload = try Bridge.payload(
+            bridge.setManualPlatformListenSeconds(sourceId: sourceId, manualSeconds: manualSeconds)
+        ) as? [String: Any] else { return [:] }
+        return payload
     }
 
     // MARK: - JSON 助手

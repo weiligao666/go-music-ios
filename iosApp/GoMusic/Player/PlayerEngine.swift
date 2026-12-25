@@ -5,7 +5,7 @@ import UIKit
 import UniformTypeIdentifiers
 @preconcurrency import GoMusicCore
 
-/// 用自定义 scheme 拦截 AVPlayer 请求：
+/// 用自定义 scheme 拦截普通 HTTP/HTTPS 音频流：
 /// 1) 还原原始 `http` / `https`（`gomusicstream` → `http`，`gomusicstreams` → `https`）；
 /// 2) 注入各音源防盗链 `Referer` / `Cookie` / `User-Agent`；
 /// 3) 把响应 MIME / 扩展名转换为 Apple 标准 UTI（尤其是 `org.xiph.flac`），避免 `application/octet-stream` 导致探测失败；
@@ -165,7 +165,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
         let requestedLength = Int64(dataReq?.requestedLength ?? 0)
         let requestedEnd: Int64? = (!requestsToEnd && requestedLength > 0) ? (requestedOffset + requestedLength) : nil
 
-        // 1) 若磁盘已有元数据，先行回填 ContentInformation
         let existingMeta = AudioCacheStore.shared.cachedMeta(keyHash: cacheKeyHash)
         if let info = loadingRequest.contentInformationRequest,
            let meta = existingMeta,
@@ -175,7 +174,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             info.isByteRangeAccessSupported = true
         }
 
-        // 2) 先从磁盘缓存直接喂入已命中的连续前缀
         var cursor = requestedOffset
         if let dataReq {
             let chunkStep: Int64 = 256 * 1024
@@ -205,7 +203,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             }
         }
 
-        // 检查是否已经完全由本地磁盘满足
         if let end = requestedEnd, cursor >= end, loadingRequest.contentInformationRequest == nil || (existingMeta?.totalLength ?? 0) > 0 {
             loadingRequest.finishLoading()
             return true
@@ -219,7 +216,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             return true
         }
 
-        // 3) 剩余未命中区间走网络流式拉取，并边播边写入 AudioCacheStore
         var request = URLRequest(url: realURL)
         request.httpMethod = "GET"
         for (key, value) in headers {
@@ -228,7 +224,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
         if let end = requestedEnd, loadingRequest.contentInformationRequest == nil {
             request.setValue("bytes=\(cursor)-\(end - 1)", forHTTPHeaderField: "Range")
         } else {
-            // 带 contentInformationRequest 或 requestsToEnd 时请求到文件末尾，便于拿 Content-Range 总长度并顺畅续播缓存
             request.setValue("bytes=\(cursor)-", forHTTPHeaderField: "Range")
         }
 
@@ -289,7 +284,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             return
         }
 
-        // 解析真实总长度与服务端实际起始偏移（兼容部分忽略 Range 返回 200 的源）
         var totalLength: Int64 = 0
         if http.statusCode == 206 {
             if let contentRange = http.value(forHTTPHeaderField: "Content-Range") ?? http.value(forHTTPHeaderField: "content-range"),
@@ -299,7 +293,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             }
             active.currentReceiveOffset = active.networkStartOffset
         } else {
-            // 200 OK：从 0 字节开始返回
             active.currentReceiveOffset = 0
             if http.expectedContentLength > 0 {
                 totalLength = http.expectedContentLength
@@ -335,7 +328,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
         let chunkEnd = chunkStart + Int64(data.count)
         active.currentReceiveOffset = chunkEnd
 
-        // 1) 落盘到边听边存缓存
         AudioCacheStore.shared.writeChunk(
             keyHash: cacheKeyHash,
             offset: chunkStart,
@@ -343,7 +335,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             maxCacheMb: maxCacheMb
         )
 
-        // 2) 回填给 AVPlayer 当前请求的区间
         guard let dataReq = active.loadingRequest.dataRequest else { return }
         let feedStart = max(chunkStart, active.deliveredOffset)
         let feedEnd: Int64
@@ -363,7 +354,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
             }
         }
 
-        // 若该请求是固定长度探针且已喂满，提前结束避免阻塞 AVPlayer 首帧解码
         if let reqEnd = active.requestedEnd, active.deliveredOffset >= reqEnd {
             AudioCacheStore.shared.flushMeta(keyHash: cacheKeyHash, maxCacheMb: maxCacheMb)
             active.loadingRequest.finishLoading()
@@ -404,20 +394,40 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
     }
 }
 
-/// 播放内核：本地已下载优先 → 边听边存完整缓存命中 → 在线解析（加密流自动解密入缓存 / 普通流边播边存） → 锁屏与歌词同步。
+/// 播放内核（完整对齐安卓 v1.8.0 ~ v1.8.9）：
+/// - 完整播放队列、4 种播放模式（顺序 / 单曲循环 / 随机 / 心动推荐）、倍速、睡眠定时、断点持久化与开屏自动续播；
+/// - 队列独立一键排序 + 手动拖动/置顶/上下移调序（v1.8.9，不中断当前播放且不改原歌单）；
+/// - 本地音频删除联动裁剪播放队列（v1.8.8）；
+/// - 主备 CDN (`backupUrls`) 容错切换、TED 官方 HLS (`.m3u8`) 原生直播、加密流自动解密缓存（v1.8.4 / v1.8.7）；
+/// - 两阶段渐进双语歌词（英文原文即刻上屏 → 异步无缝补齐中文翻译）+ 偏移微调与搜词换词（v1.8.3 / v1.8.4）；
+/// - 后台音频会话与锁屏 / 控制中心完整切歌与进度联动。
 @MainActor
 final class PlayerEngine: NSObject, ObservableObject {
+    @Published private(set) var queue: [SongDTO] = []
+    @Published private(set) var currentIndex: Int = -1
     @Published private(set) var currentSong: SongDTO?
     @Published private(set) var currentStream: StreamDTO?
+    @Published private(set) var playMode: PlayModeKind = .order
+    @Published private(set) var playbackSpeed: Float = 1.0
+    @Published private(set) var qualityOverride: String? = nil
+
     @Published private(set) var playbackSourceBadge: String = ""
     @Published private(set) var isPlayingOfflineLocal = false
     @Published private(set) var isPlaying = false
     @Published private(set) var isLoading = false
     @Published private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
+
     @Published private(set) var lyrics: LyricsDTO?
     @Published private(set) var activeLineIndex: Int = -1
+    @Published private(set) var lyricOffsetMs: Int64 = 0
+    @Published private(set) var hasCustomLyricOverride = false
+    @Published private(set) var isTranslatingLyrics = false
+
+    @Published private(set) var sleepTimerRemainingSec: Int = 0
     @Published private(set) var errorText: String?
+
+    var onTrackRecorded: (() -> Void)?
 
     private let core = MusicCore.shared
     private var player: AVPlayer?
@@ -427,7 +437,18 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var playTask: Task<Void, Never>?
     private var lyricTask: Task<Void, Never>?
+    private var heartTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
     private var lastListenTickSecond: Int = -1
+    private var lastPersistPositionSecond: Int = -1
+
+    // CDN 容错状态
+    private var activeResolvedTrack: ResolvedTrackDTO?
+    private var activeCandidateIndex: Int = 0
+    private var activeCacheQualityId: String = "auto"
+    private var activeMaxCacheMb: Int = 256
+    private var didForceRefreshCurrent: Bool = false
+    private var pendingSeekAfterReadySec: Double = 0
 
     var hasTrack: Bool { currentSong != nil }
 
@@ -437,6 +458,13 @@ final class PlayerEngine: NSObject, ObservableObject {
         return line.translation.isEmpty ? line.text : "\(line.text)\n\(line.translation)"
     }
 
+    var sleepTimerLabel: String {
+        guard sleepTimerRemainingSec > 0 else { return "" }
+        let m = sleepTimerRemainingSec / 60
+        let s = sleepTimerRemainingSec % 60
+        return String(format: "%d:%02d", m, s)
+    }
+
     override init() {
         super.init()
         configureSession()
@@ -444,40 +472,332 @@ final class PlayerEngine: NSObject, ObservableObject {
         configureAudioSessionNotifications()
     }
 
-    // MARK: - 对外
+    // MARK: - 启动恢复与开屏自动播放（v1.8.6）
 
-    func play(song: SongDTO) {
-        if currentSong?.uniqueKey == song.uniqueKey, player != nil, errorText == nil {
+    func restoreSavedState() {
+        guard let saved = try? core.loadPlaybackState() else { return }
+        if let mode = PlayModeKind(rawValue: saved.playMode.uppercased()) {
+            playMode = mode
+        }
+        playbackSpeed = Float(min(2.0, max(0.5, saved.playbackSpeed)))
+        guard !saved.queue.isEmpty else { return }
+        queue = saved.queue
+        let idx = min(max(0, saved.currentIndex), saved.queue.count - 1)
+        currentIndex = idx
+        currentSong = saved.queue[idx]
+        position = Double(max(0, saved.positionMs)) / 1000.0
+        if let song = currentSong {
+            let songDur = song.duration >= 10_000 ? song.duration / 1000 : song.duration
+            if songDur > 0 { duration = Double(songDur) }
+            refreshLyricMeta(for: song)
+        }
+    }
+
+    /// 开屏动画结束时按安卓 v1.8.6 优先级自动起播：
+    /// 1) 若已恢复上次队列且当前空闲，从断点继续播放；
+    /// 2) 否则按 fallbackCandidates（最近播放 → 收藏 → 本地音频 → 发现首榜）起播第一批非空列表。
+    @discardableResult
+    func resumeOrAutoStartIfIdle(fallbackCandidates: [[SongDTO]]) -> Bool {
+        if isPlaying || isLoading { return false }
+        if player != nil, currentSong != nil {
+            resume()
+            return true
+        }
+        if let song = currentSong, !queue.isEmpty {
+            let startMs = Int64(max(0, position) * 1000)
+            startPlayingSong(song, startPositionMs: startMs, forceRefresh: false)
+            return true
+        }
+        if let firstList = fallbackCandidates.first(where: { !$0.isEmpty }),
+           let firstSong = firstList.first {
+            play(song: firstSong, inQueue: firstList)
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 队列播放控制
+
+    func play(song: SongDTO, inQueue newQueue: [SongDTO]? = nil, startPositionMs: Int64 = 0) {
+        if let newQueue, !newQueue.isEmpty {
+            queue = newQueue
+            if let idx = newQueue.firstIndex(where: { $0.uniqueKey == song.uniqueKey }) {
+                currentIndex = idx
+            } else {
+                queue.insert(song, at: 0)
+                currentIndex = 0
+            }
+        } else if let existingIdx = queue.firstIndex(where: { $0.uniqueKey == song.uniqueKey }) {
+            currentIndex = existingIdx
+            if currentSong?.uniqueKey == song.uniqueKey, player != nil, errorText == nil, startPositionMs == 0 {
+                resume()
+                return
+            }
+        } else {
+            let insertAt = currentIndex >= 0 && currentIndex < queue.count ? currentIndex + 1 : queue.count
+            queue.insert(song, at: insertAt)
+            currentIndex = insertAt
+        }
+        startPlayingSong(song, startPositionMs: startPositionMs, forceRefresh: false)
+    }
+
+    func playQueue(_ songs: [SongDTO], startIndex: Int = 0) {
+        guard !songs.isEmpty else { return }
+        let idx = min(max(0, startIndex), songs.count - 1)
+        queue = songs
+        currentIndex = idx
+        startPlayingSong(songs[idx], startPositionMs: 0, forceRefresh: false)
+    }
+
+    func playAt(index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        currentIndex = index
+        startPlayingSong(queue[index], startPositionMs: 0, forceRefresh: false)
+    }
+
+    func addToQueue(_ song: SongDTO, playNext: Bool = false) {
+        if queue.isEmpty {
+            play(song: song, inQueue: [song])
+            return
+        }
+        if let existing = queue.firstIndex(where: { $0.uniqueKey == song.uniqueKey }) {
+            if playNext && existing != currentIndex {
+                let target = min(max(0, currentIndex + 1), queue.count - 1)
+                moveQueueItem(fromIndex: existing, toIndex: target)
+            }
+            return
+        }
+        if playNext {
+            let insertAt = min(max(0, currentIndex + 1), queue.count)
+            queue.insert(song, at: insertAt)
+        } else {
+            queue.append(song)
+        }
+        persistPlaybackState()
+    }
+
+    func removeFromQueue(at index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        let removingCurrent = (index == currentIndex)
+        let wasPlaying = isPlaying
+        queue.remove(at: index)
+        if queue.isEmpty {
+            stop()
+            persistPlaybackState()
+            return
+        }
+        if removingCurrent {
+            let nextIdx = min(index, queue.count - 1)
+            currentIndex = nextIdx
+            if wasPlaying {
+                startPlayingSong(queue[nextIdx], startPositionMs: 0, forceRefresh: false)
+            } else {
+                teardownCurrentPlayer()
+                currentSong = queue[nextIdx]
+                position = 0
+                duration = 0
+                persistPlaybackState()
+            }
+        } else {
+            if index < currentIndex { currentIndex -= 1 }
+            persistPlaybackState()
+        }
+    }
+
+    func clearQueue() {
+        queue = []
+        currentIndex = -1
+        stop()
+        persistPlaybackState()
+    }
+
+    // MARK: - 播放队列独立排序与调序（v1.8.9：不中断播放，不影响原歌单）
+
+    func sortQueue(orderId: String) {
+        guard queue.count > 1 else { return }
+        guard let result = try? core.sortQueue(queue: queue, currentIndex: currentIndex, orderId: orderId) else {
+            return
+        }
+        queue = result.queue
+        currentIndex = result.currentIndex
+        persistPlaybackState()
+    }
+
+    func moveQueueItem(fromIndex: Int, toIndex: Int) {
+        guard queue.count > 1, fromIndex != toIndex else { return }
+        guard let result = try? core.moveQueueItem(
+            queue: queue,
+            currentIndex: currentIndex,
+            fromIndex: fromIndex,
+            toIndex: toIndex
+        ) else { return }
+        queue = result.queue
+        currentIndex = result.currentIndex
+        persistPlaybackState()
+    }
+
+    func moveQueueItemToTop(index: Int) {
+        guard index > 0, index < queue.count else { return }
+        moveQueueItem(fromIndex: index, toIndex: 0)
+    }
+
+    /// 本地音频删除时联动裁剪播放队列（v1.8.8）
+    @discardableResult
+    func removeSongsFromQueue(keys: Set<String>) -> Int {
+        guard !keys.isEmpty, !queue.isEmpty else { return 0 }
+        guard let pruned = try? core.pruneQueue(
+            queue: queue,
+            currentIndex: currentIndex,
+            currentSong: currentSong,
+            removeKeys: keys
+        ) else { return 0 }
+        guard pruned.removedCount > 0 else { return 0 }
+
+        let wasPlaying = isPlaying
+        queue = pruned.queue
+        currentIndex = pruned.currentIndex
+
+        if queue.isEmpty || pruned.currentIndex < 0 {
+            stop()
+        } else if pruned.currentSongRemoved, let nextSong = pruned.currentSong {
+            if wasPlaying {
+                startPlayingSong(nextSong, startPositionMs: 0, forceRefresh: false)
+            } else {
+                teardownCurrentPlayer()
+                currentSong = nextSong
+                position = 0
+                duration = 0
+                isPlaying = false
+                isLoading = false
+            }
+        }
+        persistPlaybackState()
+        return pruned.removedCount
+    }
+
+    // MARK: - 切歌、播放模式、倍速、音质与睡眠定时
+
+    func next(userInitiated: Bool = true) {
+        guard !queue.isEmpty else { return }
+        if !userInitiated && playMode == .repeatOne, let song = currentSong {
+            seek(to: 0)
             resume()
             return
         }
+        let targetIdx: Int
+        switch playMode {
+        case .shuffle:
+            if queue.count <= 1 {
+                targetIdx = 0
+            } else {
+                var candidate = Int.random(in: 0..<queue.count)
+                if candidate == currentIndex {
+                    candidate = (currentIndex + 1) % queue.count
+                }
+                targetIdx = candidate
+            }
+        case .heart:
+            if currentIndex + 1 < queue.count {
+                targetIdx = currentIndex + 1
+            } else {
+                targetIdx = 0
+            }
+            if queue.count - currentIndex <= 3 {
+                appendHeartRecommendationsIfNeeded()
+            }
+        case .order, .repeatOne:
+            targetIdx = (currentIndex + 1) % queue.count
+        }
+        currentIndex = targetIdx
+        startPlayingSong(queue[targetIdx], startPositionMs: 0, forceRefresh: false)
+    }
 
-        playTask?.cancel()
-        lyricTask?.cancel()
-        teardownCurrentPlayer()
+    func previous() {
+        guard !queue.isEmpty else { return }
+        if position > 4.0 && queue.count > 1 {
+            seek(to: 0)
+            return
+        }
+        let targetIdx: Int
+        if playMode == .shuffle && queue.count > 1 {
+            var candidate = Int.random(in: 0..<queue.count)
+            if candidate == currentIndex {
+                candidate = (currentIndex - 1 + queue.count) % queue.count
+            }
+            targetIdx = candidate
+        } else {
+            targetIdx = (currentIndex - 1 + queue.count) % queue.count
+        }
+        currentIndex = targetIdx
+        startPlayingSong(queue[targetIdx], startPositionMs: 0, forceRefresh: false)
+    }
 
-        isLoading = true
-        errorText = nil
-        currentSong = song
-        currentStream = nil
-        playbackSourceBadge = ""
-        isPlayingOfflineLocal = false
-        lyrics = nil
-        activeLineIndex = -1
-        position = 0
-        duration = 0
-        lastListenTickSecond = -1
+    func skipBy(seconds delta: Double) {
+        let target = min(max(0, position + delta), max(0, duration))
+        seek(to: target)
+    }
 
-        playTask = Task { [weak self] in
-            guard let self else { return }
-            await self.resolveAndStartPlayback(for: song)
+    func cyclePlayMode() {
+        setPlayMode(playMode.next)
+    }
+
+    func setPlayMode(_ mode: PlayModeKind) {
+        playMode = mode
+        if mode == .heart {
+            appendHeartRecommendationsIfNeeded()
+        }
+        persistPlaybackState()
+    }
+
+    func setPlaybackSpeed(_ speed: Float) {
+        let clamped = min(2.0, max(0.5, speed))
+        playbackSpeed = clamped
+        if isPlaying {
+            player?.rate = clamped
+        }
+        updateNowPlayingPlaybackRate()
+        persistPlaybackState()
+    }
+
+    func setQualityOverride(_ qualityId: String?) {
+        qualityOverride = qualityId
+        if let song = currentSong {
+            let resumeMs = Int64(max(0, position) * 1000)
+            startPlayingSong(song, startPositionMs: resumeMs, forceRefresh: true)
+        }
+    }
+
+    func setSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        guard minutes > 0 else {
+            sleepTimerRemainingSec = 0
+            return
+        }
+        sleepTimerRemainingSec = minutes * 60
+        sleepTimerTask = Task { [weak self] in
+            while let self, !Task.isCancelled, self.sleepTimerRemainingSec > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                self.sleepTimerRemainingSec = max(0, self.sleepTimerRemainingSec - 1)
+                if self.sleepTimerRemainingSec == 0 {
+                    self.pause()
+                    return
+                }
+            }
         }
     }
 
     func resume() {
-        guard let player else { return }
+        guard let player else {
+            if let song = currentSong {
+                startPlayingSong(song, startPositionMs: Int64(max(0, position) * 1000), forceRefresh: false)
+            }
+            return
+        }
         try? AVAudioSession.sharedInstance().setActive(true)
         player.play()
+        player.rate = playbackSpeed
         isPlaying = true
         updateNowPlayingPlaybackRate()
     }
@@ -486,13 +806,16 @@ final class PlayerEngine: NSObject, ObservableObject {
         player?.pause()
         isPlaying = false
         updateNowPlayingPlaybackRate()
+        persistPlaybackState()
     }
 
     func toggle() { isPlaying ? pause() : resume() }
 
     func seek(to seconds: Double) {
-        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
-        position = seconds
+        let clamped = max(0, seconds)
+        player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+        position = clamped
+        updateActiveLyricLine(forSeconds: clamped)
         updateNowPlayingPlaybackRate()
     }
 
@@ -504,25 +827,140 @@ final class PlayerEngine: NSObject, ObservableObject {
         isLoading = false
         currentSong = nil
         currentStream = nil
+        activeResolvedTrack = nil
         playbackSourceBadge = ""
         isPlayingOfflineLocal = false
         lyrics = nil
+        activeLineIndex = -1
+        position = 0
+        duration = 0
+        errorText = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
-    // MARK: - 解析与播放主流程
+    // MARK: - 歌词偏移与换词
 
-    private func resolveAndStartPlayback(for song: SongDTO) async {
+    func adjustLyricOffset(deltaMs: Int64) {
+        guard let song = currentSong else { return }
+        let next = min(15_000, max(-15_000, lyricOffsetMs + deltaMs))
+        lyricOffsetMs = next
+        try? core.setLyricOffsetMs(songKey: song.uniqueKey, offsetMs: next)
+        updateActiveLyricLine(forSeconds: position)
+    }
+
+    func resetLyricOffset() {
+        guard let song = currentSong else { return }
+        lyricOffsetMs = 0
+        try? core.setLyricOffsetMs(songKey: song.uniqueKey, offsetMs: 0)
+        updateActiveLyricLine(forSeconds: position)
+    }
+
+    func applyLyricOverride(targetSong: SongDTO) {
+        guard let song = currentSong else { return }
+        try? core.setLyricOverride(songKey: song.uniqueKey, targetSong: targetSong)
+        hasCustomLyricOverride = true
+        loadTwoPhaseLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: song.ext)
+    }
+
+    func clearLyricOverride() {
+        guard let song = currentSong else { return }
+        try? core.clearLyricOverride(songKey: song.uniqueKey)
+        hasCustomLyricOverride = false
+        loadTwoPhaseLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: song.ext)
+    }
+
+    // MARK: - 内部播放主流程
+
+    private func startPlayingSong(_ song: SongDTO, startPositionMs: Int64, forceRefresh: Bool) {
+        playTask?.cancel()
+        lyricTask?.cancel()
+        teardownCurrentPlayer()
+
+        isLoading = true
+        errorText = nil
+        currentSong = song
+        currentStream = nil
+        activeResolvedTrack = nil
+        activeCandidateIndex = 0
+        didForceRefreshCurrent = forceRefresh
+        pendingSeekAfterReadySec = Double(max(0, startPositionMs)) / 1000.0
+        playbackSourceBadge = ""
+        isPlayingOfflineLocal = false
+        lyrics = nil
+        activeLineIndex = -1
+        isTranslatingLyrics = false
+        position = pendingSeekAfterReadySec
+        duration = 0
+        lastListenTickSecond = -1
+        lastPersistPositionSecond = -1
+
+        refreshLyricMeta(for: song)
+        try? core.recordPlayed(song: song)
+        onTrackRecorded?()
+        persistPlaybackState()
+
+        if playMode == .heart && queue.count - currentIndex <= 3 {
+            appendHeartRecommendationsIfNeeded()
+        }
+
+        playTask = Task { [weak self] in
+            guard let self else { return }
+            await self.resolveAndStartPlayback(for: song, forceRefresh: forceRefresh)
+        }
+    }
+
+    private func refreshLyricMeta(for song: SongDTO) {
+        if let info = try? core.lyricOffsetInfo(songKey: song.uniqueKey) {
+            lyricOffsetMs = info.offsetMs
+            hasCustomLyricOverride = info.hasCustomOverride
+        } else {
+            lyricOffsetMs = 0
+            hasCustomLyricOverride = false
+        }
+    }
+
+    private func resolveAndStartPlayback(for song: SongDTO, forceRefresh: Bool) async {
         let settings = (try? core.settings()) ?? [:]
         let preferLocal = (settings["preferLocalDownloadedPlayback"] as? Bool) ?? true
         let autoSwitch = (settings["autoSwitchSource"] as? Bool) ?? true
         let maxCacheMb = (settings["audioCacheMaxMb"] as? Int) ?? 256
         let transport = NetworkMonitor.shared.transport
-        let quality = (try? core.effectivePlaybackQualityId(transport: transport))
+        let quality = qualityOverride
+            ?? (try? core.effectivePlaybackQualityId(transport: transport))
             ?? ((settings["defaultQuality"] as? String) ?? "auto")
+        activeCacheQualityId = quality
+        activeMaxCacheMb = maxCacheMb
 
         // 1) 本地曲目或已下载离线文件优先（零流量秒播）
-        if song.isLocal || preferLocal {
+        if !forceRefresh && (song.isLocal || preferLocal) {
+            if song.isLocal, !song.localFilePath.isEmpty, FileManager.default.fileExists(atPath: song.localFilePath) {
+                guard !Task.isCancelled else { return }
+                let localURL = URL(fileURLWithPath: song.localFilePath)
+                let ext = localURL.pathExtension.isEmpty ? (song.ext.isEmpty ? "mp3" : song.ext) : localURL.pathExtension.lowercased()
+                let siblingLrc = localURL.deletingPathExtension().appendingPathExtension("lrc").path
+                let syntheticStream = StreamDTO(
+                    url: localURL.absoluteString,
+                    ext: ext,
+                    bitrate: song.bitrate,
+                    size: song.size,
+                    encryptedMode: "",
+                    decryptKey: "",
+                    preview: false,
+                    backupUrls: [],
+                    headers: [:]
+                )
+                isPlayingOfflineLocal = true
+                playbackSourceBadge = "本地音频 · \(ext.uppercased())"
+                startLocalFile(url: localURL, stream: syntheticStream)
+                loadTwoPhaseLyrics(
+                    for: song,
+                    localAudioPath: song.localFilePath,
+                    localLyricPath: FileManager.default.fileExists(atPath: siblingLrc) ? siblingLrc : nil,
+                    extHint: ext
+                )
+                return
+            }
+
             if let offlineMatch = try? core.findOfflineMatch(song: song),
                !offlineMatch.path.isEmpty,
                FileManager.default.fileExists(atPath: offlineMatch.path) {
@@ -536,22 +974,24 @@ final class PlayerEngine: NSObject, ObservableObject {
                     encryptedMode: "",
                     decryptKey: "",
                     preview: false,
+                    backupUrls: [],
                     headers: [:]
                 )
                 isPlayingOfflineLocal = true
                 playbackSourceBadge = "本地离线 · \(offlineMatch.ext.uppercased())"
                 startLocalFile(url: localURL, stream: syntheticStream)
-                loadLyrics(for: song, localAudioPath: offlineMatch.path, localLyricPath: offlineMatch.lyricPath, extHint: offlineMatch.ext)
+                loadTwoPhaseLyrics(for: song, localAudioPath: offlineMatch.path, localLyricPath: offlineMatch.lyricPath, extHint: offlineMatch.ext)
                 return
             }
         }
 
-        // 2) 边听边存完整缓存命中（免解析、免流量秒播）
-        if let cacheHit = AudioCacheStore.shared.findCompleteFile(
-            songKey: song.uniqueKey,
-            qualityId: quality,
-            allowAnyQualityFallback: !NetworkMonitor.shared.isConnected
-        ) {
+        // 2) 边听边存完整缓存命中
+        if !forceRefresh,
+           let cacheHit = AudioCacheStore.shared.findCompleteFile(
+               songKey: song.uniqueKey,
+               qualityId: quality,
+               allowAnyQualityFallback: !NetworkMonitor.shared.isConnected
+           ) {
             guard !Task.isCancelled else { return }
             let cachedStream = StreamDTO(
                 url: cacheHit.url.absoluteString,
@@ -561,23 +1001,24 @@ final class PlayerEngine: NSObject, ObservableObject {
                 encryptedMode: "",
                 decryptKey: "",
                 preview: false,
+                backupUrls: [],
                 headers: [:]
             )
             isPlayingOfflineLocal = false
             playbackSourceBadge = "已缓存 · \(cacheHit.ext.uppercased())"
             startLocalFile(url: cacheHit.url, stream: cachedStream)
-            loadLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: cacheHit.ext)
+            loadTwoPhaseLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: cacheHit.ext)
             return
         }
 
-        // 3) 在线解析流地址
-        loadLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: song.ext)
+        // 3) 在线解析流地址（并发加载两阶段双语歌词）
+        loadTwoPhaseLyrics(for: song, localAudioPath: nil, localLyricPath: nil, extHint: song.ext)
         do {
             guard let resolved = try await core.resolveStream(
                 song: song,
                 qualityId: quality,
                 allowCrossSource: autoSwitch,
-                forceRefresh: false
+                forceRefresh: forceRefresh
             ) else {
                 guard !Task.isCancelled else { return }
                 fail("没有拿到可播放的地址（可能需要先登录对应平台）")
@@ -585,8 +1026,8 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
             guard !Task.isCancelled else { return }
 
-            // 跨源兜底解析后若目标源歌曲已有完整缓存，同样直接命中
-            if resolved.song.uniqueKey != song.uniqueKey,
+            if !forceRefresh,
+               resolved.song.uniqueKey != song.uniqueKey,
                let crossHit = AudioCacheStore.shared.findCompleteFile(
                    songKey: resolved.song.uniqueKey,
                    qualityId: quality,
@@ -597,24 +1038,87 @@ final class PlayerEngine: NSObject, ObservableObject {
                 return
             }
 
-            // 4) 加密流（咪咕 Z3D / 汽水 CENC）：先拉取并调用核心解密入缓存池，再走本地播放
+            // 4) 加密流（咪咕 Z3D / 汽水 CENC）：拉取解密后走本地播放
             if resolved.stream.isEncrypted {
                 try await playEncryptedStream(resolved: resolved, originalSongKey: song.uniqueKey, qualityId: quality, maxCacheMb: maxCacheMb)
                 return
             }
 
-            // 5) 常规 HTTP/HTTPS 流：挂 StreamResourceLoader 边播边存
-            playbackSourceBadge = "边听边存 · \(resolved.stream.ext.uppercased())"
-            startStreamingWithCache(
-                resolved: resolved,
-                cacheSongKey: song.uniqueKey,
-                qualityId: quality,
-                maxCacheMb: maxCacheMb
-            )
+            // 5) 常规流 / HLS 流：启动第 0 个候选 CDN 节点
+            activeResolvedTrack = resolved
+            activeCandidateIndex = 0
+            startCandidateStream(resolved: resolved, candidateIndex: 0, cacheSongKey: song.uniqueKey)
         } catch {
             guard !Task.isCancelled else { return }
             fail(error.localizedDescription)
         }
+    }
+
+    private func startCandidateStream(resolved: ResolvedTrackDTO, candidateIndex: Int, cacheSongKey: String) {
+        let candidates = resolved.stream.candidateUrls
+        guard candidateIndex >= 0, candidateIndex < candidates.count, let url = URL(string: candidates[candidateIndex]) else {
+            fail("播放地址无效")
+            return
+        }
+        activeCandidateIndex = candidateIndex
+
+        let badge = core.formatQualityBadge(ext: resolved.stream.ext, bitrateKbps: resolved.stream.bitrate)
+        let crossTag = (currentSong != nil && resolved.song.source != currentSong?.source)
+            ? "跨源 \(resolved.song.source.uppercased()) · "
+            : ""
+
+        // TED 官方 HLS (.m3u8) 直接交由 AVPlayer 原生 HLS 引擎播放，不经 StreamResourceLoader 改写 scheme
+        if url.absoluteString.lowercased().contains(".m3u8") || resolved.stream.isHls {
+            playbackSourceBadge = "\(crossTag)HLS 官方直连"
+            var options: [String: Any] = [:]
+            if !resolved.stream.headers.isEmpty {
+                options["AVURLAssetHTTPHeaderFieldsKey"] = resolved.stream.headers
+            }
+            let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+            let item = AVPlayerItem(asset: asset)
+            attachAndPlay(item: item, stream: resolved.stream)
+            return
+        }
+
+        let nodeTag = candidateIndex > 0 ? "备线\(candidateIndex + 1) · " : ""
+        let qualityLabel = badge.isEmpty ? resolved.stream.ext.uppercased() : badge
+        playbackSourceBadge = "\(crossTag)\(nodeTag)\(qualityLabel)"
+
+        let streamLoader = StreamResourceLoader(
+            songKey: cacheSongKey,
+            qualityId: activeCacheQualityId,
+            extHint: resolved.stream.ext,
+            maxCacheMb: activeMaxCacheMb,
+            headers: resolved.stream.headers
+        )
+        loader = streamLoader
+        let asset = AVURLAsset(url: StreamResourceLoader.rewrite(url))
+        asset.resourceLoader.setDelegate(streamLoader, queue: streamLoader.loaderQueue)
+        let item = AVPlayerItem(asset: asset)
+        attachAndPlay(item: item, stream: resolved.stream)
+    }
+
+    private func handlePlaybackFailure(errorDescription: String) {
+        // 1) 优先尝试主备 CDN 列表中的下一个节点
+        if let resolved = activeResolvedTrack, let song = currentSong {
+            let candidates = resolved.stream.candidateUrls
+            let nextIdx = activeCandidateIndex + 1
+            if nextIdx < candidates.count {
+                teardownCurrentPlayer()
+                isLoading = true
+                errorText = nil
+                startCandidateStream(resolved: resolved, candidateIndex: nextIdx, cacheSongKey: song.uniqueKey)
+                return
+            }
+        }
+        // 2) 若所有节点均失败且尚未强制刷新过签名直链，自动强刷解析一次
+        if !didForceRefreshCurrent, let song = currentSong, !song.isLocal {
+            didForceRefreshCurrent = true
+            let resumeMs = Int64(max(0, position) * 1000)
+            startPlayingSong(song, startPositionMs: resumeMs, forceRefresh: true)
+            return
+        }
+        fail(errorDescription)
     }
 
     private func playEncryptedStream(
@@ -678,7 +1182,6 @@ final class PlayerEngine: NSObject, ObservableObject {
         if let cachedURL {
             playURL = cachedURL
         } else {
-            // 若入缓存失败，保留临时解密文件直接播放
             let fallbackURL = stagingDir.appendingPathComponent("playing_current.\(detectedExt)")
             try? fm.removeItem(at: fallbackURL)
             try fm.copyItem(at: decTemp, to: fallbackURL)
@@ -691,25 +1194,58 @@ final class PlayerEngine: NSObject, ObservableObject {
         startLocalFile(url: playURL, stream: updatedStream)
     }
 
-    private func loadLyrics(for song: SongDTO, localAudioPath: String?, localLyricPath: String?, extHint: String) {
+    /// 两阶段渐进双语歌词加载（v1.8.3 / v1.8.4）：
+    /// 阶段一秒出英文原文或官方双语 VTT 字幕；若仍缺中文译文，阶段二后台异步补齐不丢当前进度。
+    private func loadTwoPhaseLyrics(for song: SongDTO, localAudioPath: String?, localLyricPath: String?, extHint: String) {
         lyricTask?.cancel()
+        isTranslatingLyrics = false
         lyricTask = Task { [weak self] in
             guard let self else { return }
+            var initial: LyricsDTO?
             if let audioPath = localAudioPath {
                 if let localLoaded = try? self.core.localLyrics(
                     audioPath: audioPath,
                     lyricPath: localLyricPath ?? "",
                     extHint: extHint
                 ), !localLoaded.isEmpty {
-                    guard !Task.isCancelled else { return }
-                    self.lyrics = localLoaded
-                    return
+                    initial = localLoaded
                 }
             }
-            guard NetworkMonitor.shared.isConnected else { return }
-            if let onlineLoaded = try? await self.core.lyrics(song: song), !onlineLoaded.isEmpty {
-                guard !Task.isCancelled else { return }
-                self.lyrics = onlineLoaded
+            if initial == nil, NetworkMonitor.shared.isConnected {
+                if let fastLoaded = try? await self.core.lyricsFast(song: song), !fastLoaded.isEmpty {
+                    initial = fastLoaded
+                }
+            }
+            guard !Task.isCancelled, let stage1 = initial else { return }
+            self.lyrics = stage1
+            self.updateActiveLyricLine(forSeconds: self.position)
+
+            if stage1.needsTranslation && NetworkMonitor.shared.isConnected {
+                self.isTranslatingLyrics = true
+                defer { self.isTranslatingLyrics = false }
+                if let translated = try? await self.core.translateLyrics(stage1, cacheId: song.uniqueKey),
+                   !Task.isCancelled,
+                   !translated.isEmpty {
+                    self.lyrics = translated
+                    self.updateActiveLyricLine(forSeconds: self.position)
+                }
+            }
+        }
+    }
+
+    private func appendHeartRecommendationsIfNeeded() {
+        guard heartTask == nil, let seed = currentSong else { return }
+        let excluded = queue
+        heartTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.heartTask = nil }
+            guard let recs = try? await self.core.heartSongs(seed: seed, excluded: excluded, limit: 15),
+                  !recs.isEmpty else { return }
+            let existing = Set(self.queue.map(\.uniqueKey))
+            let fresh = recs.filter { !existing.contains($0.uniqueKey) }
+            if !fresh.isEmpty {
+                self.queue.append(contentsOf: fresh)
+                self.persistPlaybackState()
             }
         }
     }
@@ -717,30 +1253,6 @@ final class PlayerEngine: NSObject, ObservableObject {
     private func startLocalFile(url: URL, stream: StreamDTO) {
         let item = AVPlayerItem(url: url)
         attachAndPlay(item: item, stream: stream)
-    }
-
-    private func startStreamingWithCache(
-        resolved: ResolvedTrackDTO,
-        cacheSongKey: String,
-        qualityId: String,
-        maxCacheMb: Int
-    ) {
-        guard let url = URL(string: resolved.stream.url) else {
-            fail("播放地址无效")
-            return
-        }
-        let streamLoader = StreamResourceLoader(
-            songKey: cacheSongKey,
-            qualityId: qualityId,
-            extHint: resolved.stream.ext,
-            maxCacheMb: maxCacheMb,
-            headers: resolved.stream.headers
-        )
-        loader = streamLoader
-        let asset = AVURLAsset(url: StreamResourceLoader.rewrite(url))
-        asset.resourceLoader.setDelegate(streamLoader, queue: streamLoader.loaderQueue)
-        let item = AVPlayerItem(asset: asset)
-        attachAndPlay(item: item, stream: resolved.stream)
     }
 
     private func attachAndPlay(item: AVPlayerItem, stream: StreamDTO) {
@@ -761,12 +1273,22 @@ final class PlayerEngine: NSObject, ObservableObject {
                     } else if let songDur = self.currentSong?.duration, songDur > 0 {
                         self.duration = Double(songDur >= 10_000 ? songDur / 1000 : songDur)
                     }
+                    if self.pendingSeekAfterReadySec > 1.0 {
+                        let target = min(self.pendingSeekAfterReadySec, max(0, self.duration - 1))
+                        self.pendingSeekAfterReadySec = 0
+                        newPlayer.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                        self.position = target
+                    } else {
+                        self.pendingSeekAfterReadySec = 0
+                    }
                     self.beginTimeObserver()
                     newPlayer.play()
+                    newPlayer.rate = self.playbackSpeed
                     self.isPlaying = true
                     self.updateNowPlaying()
                 case .failed:
-                    self.fail(observedItem.error?.localizedDescription ?? "播放失败")
+                    let msg = observedItem.error?.localizedDescription ?? "播放失败"
+                    self.handlePlaybackFailure(errorDescription: msg)
                 default:
                     break
                 }
@@ -780,11 +1302,19 @@ final class PlayerEngine: NSObject, ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isPlaying = false
-                self.position = self.duration
-                self.updateNowPlayingPlaybackRate()
+                self.handleTrackEnded()
             }
         }
+    }
+
+    private func handleTrackEnded() {
+        if queue.count <= 1 && playMode != .repeatOne && playMode != .heart {
+            isPlaying = false
+            position = duration
+            updateNowPlayingPlaybackRate()
+            return
+        }
+        next(userInitiated: false)
     }
 
     private func teardownCurrentPlayer() {
@@ -820,21 +1350,43 @@ final class PlayerEngine: NSObject, ObservableObject {
                    itemDur.isFinite, itemDur > 0 {
                     self.duration = itemDur
                 }
-                if let lyrics = self.lyrics {
-                    self.activeLineIndex = lyrics.activeLineIndex(at: Int64(seconds * 1000))
-                }
+                self.updateActiveLyricLine(forSeconds: seconds)
                 self.tickListenSeconds(seconds: seconds)
+                self.tickPersistPosition(seconds: seconds)
             }
         }
     }
 
-    /// 每满整 30 秒往核心记一次本地听歌时长（核心内部会按 sourceId 归档）
+    private func updateActiveLyricLine(forSeconds seconds: Double) {
+        guard let lyrics else { return }
+        let adjustedMs = Int64(seconds * 1000) + lyricOffsetMs
+        activeLineIndex = lyrics.activeLineIndex(at: adjustedMs)
+    }
+
     private func tickListenSeconds(seconds: Double) {
         guard let song = currentSong else { return }
         let bucket = Int(seconds / 30)
         guard bucket > 0, bucket != lastListenTickSecond else { return }
         lastListenTickSecond = bucket
         try? core.addLocalListenSeconds(30, sourceId: song.source)
+    }
+
+    private func tickPersistPosition(seconds: Double) {
+        guard let song = currentSong else { return }
+        let bucket = Int(seconds / 10)
+        guard bucket > 0, bucket != lastPersistPositionSecond else { return }
+        lastPersistPositionSecond = bucket
+        try? core.savePlaybackPosition(songKey: song.uniqueKey, positionMs: Int64(seconds * 1000))
+    }
+
+    private func persistPlaybackState() {
+        try? core.savePlaybackState(
+            queue: queue,
+            currentIndex: currentIndex,
+            positionMs: Int64(max(0, position) * 1000),
+            playMode: playMode.rawValue,
+            playbackSpeed: Double(playbackSpeed)
+        )
     }
 
     private func fail(_ message: String) {
@@ -847,7 +1399,7 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func configureSession() {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetooth])
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             errorText = "音频会话初始化失败：\(error.localizedDescription)"
@@ -905,6 +1457,14 @@ final class PlayerEngine: NSObject, ObservableObject {
             Task { @MainActor in self?.toggle() }
             return .success
         }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next(userInitiated: true) }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previous() }
+            return .success
+        }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             Task { @MainActor in self?.seek(to: event.positionTime) }
@@ -918,7 +1478,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             MPMediaItemPropertyTitle: song.name,
             MPMediaItemPropertyArtist: song.artist,
             MPMediaItemPropertyAlbumTitle: song.album,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackSpeed) : 0.0,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
         ]
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
@@ -939,8 +1499,9 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func updateNowPlayingPlaybackRate() {
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(playbackSpeed) : 0.0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
+        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }

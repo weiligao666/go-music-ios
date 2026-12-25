@@ -22,8 +22,9 @@ struct GoMusicApp: App {
                 .environmentObject(store)
                 .environmentObject(store.player)
                 .environmentObject(store.downloads)
+                .environmentObject(store.localAudio)
                 .task { store.bootstrap() }
-                .preferredColorScheme(nil)
+                .preferredColorScheme(store.preferredColorScheme)
         }
     }
 }
