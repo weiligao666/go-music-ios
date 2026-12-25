@@ -490,7 +490,7 @@ struct ParsedLinkSheet: View {
     var onPlay: (() -> Void)? = nil
 
     var body: some View {
-        NavigationStack(path: $navPath) {
+        NavigationStack {
             List {
                 if let parsed {
                     if let song = parsed.song {

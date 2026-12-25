@@ -383,11 +383,13 @@ struct DiscoverView: View {
         selectedCategoryId = ""
         defer { isLoadingSource = false }
 
-        async let topsTask = (try? store.core.topLists(sourceId: sourceId)) ?? []
-        async let catsTask = (try? store.core.categories(sourceId: sourceId)) ?? []
+        let hasCookie = !(store.cookies[sourceId] ?? "").isEmpty
+        let coreRef = store.core
+        async let topsTask = (try? coreRef.topLists(sourceId: sourceId)) ?? []
+        async let catsTask = (try? coreRef.categories(sourceId: sourceId)) ?? []
         async let userPlTask: [PlaylistDTO] = {
-            if let cookie = store.cookies[sourceId], !cookie.isEmpty {
-                return (try? await store.core.userPlaylists(sourceId: sourceId)) ?? []
+            if hasCookie {
+                return (try? await coreRef.userPlaylists(sourceId: sourceId)) ?? []
             }
             return []
         }()

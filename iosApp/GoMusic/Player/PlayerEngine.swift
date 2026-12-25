@@ -679,7 +679,7 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func next(userInitiated: Bool = true) {
         guard !queue.isEmpty else { return }
-        if !userInitiated && playMode == .repeatOne, let song = currentSong {
+        if !userInitiated && playMode == .repeatOne, currentSong != nil {
             seek(to: 0)
             resume()
             return
