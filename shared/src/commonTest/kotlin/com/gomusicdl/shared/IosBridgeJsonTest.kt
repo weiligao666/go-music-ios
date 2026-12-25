@@ -49,7 +49,7 @@ class IosBridgeJsonTest {
             assertTrue(sources.optBoolean("ok"))
             val sourceArr = sources.optJSONArray("data")
             assertNotNull(sourceArr)
-            assertEquals(13, sourceArr.length(), "MusicSource 应导出 13 个平台")
+            assertEquals(14, sourceArr.length(), "MusicSource 应导出 14 个平台（含英文播客）")
             val netease = sourceArr.getJSONObject(0)
             assertEquals("netease", netease.optString("id"))
             assertEquals("网易云音乐", netease.optString("name"))

@@ -85,6 +85,7 @@ enum class MusicSource(
         displayName = "Bilibili",
         shortName = "B站",
         defaultEnabled = true,
+        supportsPlaylist = false,
         supportsAlbum = false,
         supportsQrLogin = true,
         loginUrl = "https://www.bilibili.com",
@@ -96,18 +97,19 @@ enum class MusicSource(
         displayName = "汽水音乐",
         shortName = "汽水",
         defaultEnabled = false,
-        supportsTopList = true,
-        supportsCategories = true,
-        supportsUserPlaylists = true,
+        supportsTopList = false,
+        supportsCategories = false,
+        supportsUserPlaylists = false,
         loginUrl = "https://www.qishui.com",
         cookieDomain = "api.qishui.com",
-        cookieHint = "免登录可搜索与试听公开音频；配置 Cookie 与远程签名服务可解密完整无损音频。",
+        cookieHint = "免登录可搜索、试听公开曲目与提取分享页音频；完整无损需配置 Cookie 与远程签名服务。",
     ),
     FIVESING(
         id = "fivesing",
         displayName = "5sing",
         shortName = "5sing",
         defaultEnabled = false,
+        supportsPlaylist = false,
         supportsAlbum = false,
         loginUrl = "https://5sing.kugou.com",
         cookieDomain = "5sing.kugou.com",
@@ -118,26 +120,30 @@ enum class MusicSource(
         displayName = "千千音乐",
         shortName = "千千",
         defaultEnabled = false,
-        supportsCategories = true,
+        supportsPlaylist = false,
+        supportsCategories = false,
         loginUrl = "https://music.91q.com",
         cookieDomain = "music.91q.com",
-        cookieHint = "太合千千音乐，支持歌曲/专辑/歌单分类与试听下载。",
+        cookieHint = "太合千千音乐，支持歌曲/专辑搜索、专辑/歌单/单曲解析与试听下载。",
     ),
     JAMENDO(
         id = "jamendo",
         displayName = "Jamendo",
         shortName = "Jamendo",
         defaultEnabled = false,
+        supportsAlbum = false,
         loginUrl = "https://www.jamendo.com",
         cookieDomain = "www.jamendo.com",
-        cookieHint = "独立音乐与 CC 协议免费曲库，无需登录即可直接流式播放与下载。",
+        cookieHint = "独立音乐与 CC 协议免费曲库，无需登录即可直接流式播放与下载；可选配置 Jamendo 会话 Cookie。",
     ),
     JOOX(
         id = "joox",
         displayName = "JOOX",
         shortName = "JOOX",
         defaultEnabled = false,
-        supportsCategories = true,
+        supportsPlaylist = false,
+        supportsAlbum = false,
+        supportsCategories = false,
         loginUrl = "https://www.joox.com",
         cookieDomain = "www.joox.com",
         cookieHint = "海外流行曲库，内置默认会话，必要时可手动填入 wmid/session_key Cookie。",
@@ -147,11 +153,27 @@ enum class MusicSource(
         displayName = "Apple Music",
         shortName = "Apple",
         defaultEnabled = false,
+        supportsPlaylist = false,
         supportsTopList = true,
-        supportsCategories = true,
+        supportsCategories = false,
         loginUrl = "https://music.apple.com",
         cookieDomain = "amp-api.music.apple.com",
-        cookieHint = "免登录支持全球 8 地区 Top 100 榜单、搜索与公开片段试听。",
+        cookieHint = "免登录支持全球 8 地区 Top 100 榜单、专辑搜索与公开片段试听；公开接口仅返回 30 秒试听。",
+    ),
+    PODCAST(
+        id = "podcast",
+        displayName = "英文播客",
+        shortName = "播客",
+        defaultEnabled = false,
+        supportsPlaylist = true,
+        supportsAlbum = false,
+        supportsTopList = true,
+        supportsCategories = true,
+        supportsUserPlaylists = true,
+        supportsQrLogin = false,
+        loginUrl = "https://podcasts.apple.com",
+        cookieDomain = "podcasts.apple.com",
+        cookieHint = "免登录直接收听与下载：内置精选英文听力播客、Apple Podcasts 搜索与手动 RSS 订阅，支持 SRT/VTT 字幕与节目文稿转同步歌词。",
     ),
     LOCAL(
         id = "local",
@@ -163,12 +185,13 @@ enum class MusicSource(
     );
 
     companion object {
-        val onlineSources: List<MusicSource> = entries.filter { it != LOCAL }
+        val onlineSources: List<MusicSource> = entries.filter { it != LOCAL && it != PODCAST }
+        val searchableSources: List<MusicSource> = entries.filter { it != LOCAL }
         val defaultSearchSources: List<MusicSource> = onlineSources.filter { it.defaultEnabled }
-        val topListSources: List<MusicSource> = onlineSources.filter { it.supportsTopList }
-        val categorySources: List<MusicSource> = onlineSources.filter { it.supportsCategories }
+        val topListSources: List<MusicSource> = searchableSources.filter { it.supportsTopList }
+        val categorySources: List<MusicSource> = searchableSources.filter { it.supportsCategories }
         val qrLoginSources: List<MusicSource> = onlineSources.filter { it.supportsQrLogin }
-        val userPlaylistSources: List<MusicSource> = onlineSources.filter { it.supportsUserPlaylists }
+        val userPlaylistSources: List<MusicSource> = searchableSources.filter { it.supportsUserPlaylists }
 
         fun fromId(id: String?): MusicSource? {
             val normalized = id?.trim()?.lowercase() ?: return null
@@ -290,6 +313,7 @@ data class ResolvedStream(
     val bitrate: Int = 0,
     val size: Long = 0L,
     val headers: Map<String, String> = emptyMap(),
+    val backupUrls: List<String> = emptyList(),
     val encryptedMode: String = "", // "" | "soda_cenc" | "migu_z3d"
     val decryptKey: String = "",
     val isPreview: Boolean = false,
@@ -350,11 +374,12 @@ data class LyricLine(
 data class ParsedLyrics(
     val lines: List<LyricLine> = emptyList(),
     val rawLrc: String = "",
+    val isTimed: Boolean = true,
 ) {
     val isEmpty: Boolean get() = lines.isEmpty()
 
     fun activeLineIndex(positionMs: Long): Int {
-        if (lines.isEmpty()) return -1
+        if (lines.isEmpty() || !isTimed) return -1
         var low = 0
         var high = lines.lastIndex
         var ans = -1
@@ -373,6 +398,7 @@ data class ParsedLyrics(
 
 enum class DownloadStatus(val label: String) {
     QUEUED("排队中"),
+    WAITING_NETWORK("等待网络"),
     RESOLVING("解析音质"),
     DOWNLOADING("下载中"),
     DECRYPTING("解密处理"),
@@ -385,7 +411,7 @@ enum class DownloadStatus(val label: String) {
     CANCELLED("已取消");
 
     val isActive: Boolean
-        get() = this == QUEUED || this == RESOLVING || this == DOWNLOADING ||
+        get() = this == QUEUED || this == WAITING_NETWORK || this == RESOLVING || this == DOWNLOADING ||
             this == DECRYPTING || this == TAGGING || this == SYNCING_WEBDAV
 
     val isPlayable: Boolean
@@ -404,6 +430,8 @@ data class DownloadTask(
     val savedUri: String = "",
     val lyricPath: String = "",
     val ext: String = "",
+    val resolvedBitrate: Int = 0,
+    val resolvedSource: String = "",
     val message: String = "",
     val warning: String = "",
     val createdAt: Long = PlatformTime.currentTimeMillis(),
@@ -466,22 +494,24 @@ enum class AppIconPreset(
     val aliasClassName: String,
     val iosAlternateIconName: String?,
 ) {
-    GIRL("girl", "猫耳少女", "com.gomusicdl.android.LauncherGirl", null),
-    BOY("boy", "猫耳少年", "com.gomusicdl.android.LauncherBoy", "AppIconBoy"),
-    CLASSIC("classic", "经典耳机", "com.gomusicdl.android.LauncherClassic", "AppIconClassic");
+    WAVE("wave", "电蓝声波", "com.gomusic.android.LauncherWave", null),
+    GIRL("girl", "猫耳少女", "com.gomusic.android.LauncherGirl", "AppIconGirl"),
+    BOY("boy", "猫耳少年", "com.gomusic.android.LauncherBoy", "AppIconBoy"),
+    CLASSIC("classic", "经典耳机", "com.gomusic.android.LauncherClassic", "AppIconClassic");
 
     companion object {
-        fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: GIRL
+        fun fromValue(v: String?): AppIconPreset = entries.firstOrNull { it.value == v } ?: WAVE
     }
 }
 
 enum class SplashCoverMode(val value: String, val label: String) {
+    WAVE("wave", "电蓝声波"),
     GIRL("girl", "猫耳少女"),
     BOY("boy", "猫耳少年"),
     CUSTOM("custom", "相册自选");
 
     companion object {
-        fun fromValue(v: String?): SplashCoverMode = entries.firstOrNull { it.value == v } ?: GIRL
+        fun fromValue(v: String?): SplashCoverMode = entries.firstOrNull { it.value == v } ?: WAVE
     }
 }
 
@@ -496,8 +526,8 @@ data class WebDavConfig(
 }
 
 enum class DownloadDirMode(val value: String, val label: String, val displayPath: String) {
-    MUSIC("music", "Music/GoMusicDL", "Music/GoMusicDL"),
-    DOWNLOADS("downloads", "Download/GoMusicDL（音词同目录）", "Download/GoMusicDL");
+    MUSIC("music", "Music/GoMusic", "Music/GoMusic"),
+    DOWNLOADS("downloads", "Download/GoMusic（音词同目录）", "Download/GoMusic");
 
     companion object {
         fun fromValue(v: String?): DownloadDirMode = entries.firstOrNull { it.value == v } ?: MUSIC
@@ -537,6 +567,18 @@ enum class LyricSecondaryMode(val value: String, val label: String, val shortLab
         return available[(idx + 1) % available.size]
     }
 
+    fun resolveEffective(hasTranslation: Boolean, hasRomaji: Boolean): LyricSecondaryMode = when (this) {
+        OFF -> OFF
+        TRANSLATION -> if (hasTranslation) TRANSLATION else if (hasRomaji) ROMAJI else OFF
+        ROMAJI -> if (hasRomaji) ROMAJI else if (hasTranslation) TRANSLATION else OFF
+        BOTH -> when {
+            hasTranslation && hasRomaji -> BOTH
+            hasTranslation -> TRANSLATION
+            hasRomaji -> ROMAJI
+            else -> OFF
+        }
+    }
+
     companion object {
         fun fromValue(v: String?): LyricSecondaryMode =
             entries.firstOrNull { it.value == v } ?: TRANSLATION
@@ -560,6 +602,68 @@ enum class EqPreset(val value: String, val label: String, val bandLevelsMb: List
     }
 }
 
+enum class SurroundPreset(
+    val value: String,
+    val label: String,
+    val subtitle: String,
+    val centerGain: Float,
+    val frontGain: Float,
+    val surroundGain: Float,
+    val lfeBoost: Float,
+    val airGain: Float,
+    val decayFactor: Float,
+) {
+    SURROUND_51(
+        value = "surround_51",
+        label = "沉浸环绕 5.1",
+        subtitle = "均衡 5.1 声场，中置人声凝实、后环绕自然包围",
+        centerGain = 1.00f,
+        frontGain = 1.02f,
+        surroundGain = 1.00f,
+        lfeBoost = 0.34f,
+        airGain = 1.00f,
+        decayFactor = 1.00f,
+    ),
+    VOCAL_STAGE(
+        value = "vocal_stage",
+        label = "人声剧场",
+        subtitle = "强化中置人声聚光感与高频空气细节，伴奏环绕外展",
+        centerGain = 1.18f,
+        frontGain = 0.96f,
+        surroundGain = 0.88f,
+        lfeBoost = 0.20f,
+        airGain = 1.25f,
+        decayFactor = 0.88f,
+    ),
+    CONCERT_LIVE(
+        value = "concert_live",
+        label = "现场全景",
+        subtitle = "拉大前后声场纵深与早期反射包络，营造音乐厅临场感",
+        centerGain = 0.94f,
+        frontGain = 1.08f,
+        surroundGain = 1.24f,
+        lfeBoost = 0.32f,
+        airGain = 1.10f,
+        decayFactor = 1.28f,
+    ),
+    CINEMA_BASS(
+        value = "cinema_bass",
+        label = "影院低音 5.1",
+        subtitle = "强化 .1 超低音声道下潜与宽银幕环绕动态",
+        centerGain = 0.98f,
+        frontGain = 1.04f,
+        surroundGain = 1.12f,
+        lfeBoost = 0.62f,
+        airGain = 0.95f,
+        decayFactor = 1.10f,
+    );
+
+    companion object {
+        fun fromValue(v: String?): SurroundPreset =
+            entries.firstOrNull { it.value.equals(v?.trim(), ignoreCase = true) } ?: SURROUND_51
+    }
+}
+
 data class LyricOverride(
     val targetSong: Song,
     val updatedAtMs: Long = PlatformTime.currentTimeMillis(),
@@ -577,6 +681,7 @@ data class AppSettings(
     val exportLyricsLrc: Boolean = true,
     val embedMetadata: Boolean = true,
     val skipExistingFiles: Boolean = true,
+    val allowPreviewDownload: Boolean = false,
     val downloadDirMode: DownloadDirMode = DownloadDirMode.MUSIC,
     val autoSwitchSource: Boolean = true,
     val filterVersionKeywords: Boolean = false,
@@ -597,18 +702,24 @@ data class AppSettings(
     val eqPreset: EqPreset = EqPreset.FLAT,
     val eqBandLevelsMb: List<Int> = EqPreset.FLAT.bandLevelsMb,
     val bassBoostStrength: Int = 0,
+    val surroundEnabled: Boolean = false,
+    val surroundPreset: SurroundPreset = SurroundPreset.SURROUND_51,
+    val surroundStrength: Int = DEFAULT_SURROUND_STRENGTH,
     val volumeLevelingEnabled: Boolean = false,
     val smoothFadeEnabled: Boolean = true,
+    val autoPlayOnLaunch: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val appIconPreset: AppIconPreset = AppIconPreset.GIRL,
-    val splashCoverMode: SplashCoverMode = SplashCoverMode.GIRL,
+    val appIconPreset: AppIconPreset = AppIconPreset.WAVE,
+    val splashCoverMode: SplashCoverMode = SplashCoverMode.WAVE,
     val customSplashPath: String = "",
     val customAppName: String = "",
     val webDav: WebDavConfig = WebDavConfig(),
     val sodaSignerUrl: String = "",
     val sodaSignerToken: String = "",
     val selectedSearchSources: Set<String> = MusicSource.defaultSearchSources.map { it.id }.toSet(),
+    val autoCheckUpdates: Boolean = true,
+    val ignoredUpdateVersion: String = "",
 ) {
     val effectiveAppName: String
         get() = customAppName.trim().ifBlank { DEFAULT_APP_NAME }
@@ -624,8 +735,12 @@ data class AppSettings(
     val normalizedEqBands: List<Int>
         get() = List(5) { idx -> (eqBandLevelsMb.getOrNull(idx) ?: 0).coerceIn(-1200, 1200) }
 
+    val normalizedSurroundStrength: Int
+        get() = surroundStrength.coerceIn(0, 100)
+
     companion object {
         const val DEFAULT_APP_NAME = "Go Music"
+        const val DEFAULT_SURROUND_STRENGTH = 70
         val CACHE_LIMIT_OPTIONS_MB: List<Int> = listOf(256, 512, 1024, 2048)
         val CROSSFADE_OPTIONS_SEC: List<Int> = listOf(0, 2, 4, 6, 8)
     }

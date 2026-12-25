@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "GoMusicDLiOS"
+rootProject.name = "GoMusiciOS"
 include(":shared")

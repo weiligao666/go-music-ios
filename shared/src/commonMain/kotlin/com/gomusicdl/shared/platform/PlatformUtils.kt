@@ -108,4 +108,14 @@ object NumberFormat {
         val frac = absTenths % 10L
         return (if (negative && (whole > 0L || frac > 0L)) "-" else "") + "$whole.$frac"
     }
+
+    fun twoDecimals(value: Double): String {
+        val negative = value < 0.0
+        val absHundredths = kotlin.math.round(kotlin.math.abs(value) * 100.0).toLong()
+        val whole = absHundredths / 100L
+        val frac = absHundredths % 100L
+        return (if (negative && (whole > 0L || frac > 0L)) "-" else "") + "$whole.${pad2(frac)}"
+    }
 }
+
+expect fun <T> runBlockingIo(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T

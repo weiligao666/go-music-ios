@@ -1,10 +1,10 @@
 # Go Music iOS
 
-把 `go-music-dl-android` 的那套「12 平台搜索 / 解析 / 解密 / 打标」搬到 iPhone 上。
+把 `go-music-android` 的那套「12 平台搜索 / 解析 / 解密 / 打标 + 英文播客 + 跨源无损」搬到 iPhone 上。
 做法是 **KMP 共享核心 + SwiftUI 原生壳**：协议、签名、AES/RSA、MP4/CENC 解密、ID3/FLAC/MP4 打标这些一次都不重写，直接复用已有的 Kotlin 实现，iOS 侧只负责播放、界面和系统集成。
 
 ```
-go-music-dl-ios/
+go-music-ios/
 ├── shared/                    # KMP 模块，唯一的业务真相
 │   ├── src/commonMain/        # 12 个 Provider、加解密、打标、仓库、门面、IosBridge
 │   ├── src/jvmMain/           # JVM 实现（Windows 上跑单测就靠它）
@@ -38,7 +38,7 @@ Android 那份代码里真正难的不是 UI，而是这些：
 
 ```powershell
 $env:KONAN_DATA_DIR = "D:\gradle-cache\konan"
-cd "D:\artical download\deepseek-harness\REA\go-music-dl-ios"
+cd "D:\artical download\deepseek-harness\REA\go-music-ios"
 .\gradlew.bat ":shared:jvmTest" ":shared:compileKotlinIosArm64" "-Pkonan.data.dir=D:/gradle-cache/konan"
 ```
 

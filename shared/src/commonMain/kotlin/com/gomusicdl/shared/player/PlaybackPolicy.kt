@@ -4,10 +4,13 @@ import com.gomusicdl.shared.model.AppSettings
 import com.gomusicdl.shared.model.AudioQuality
 import com.gomusicdl.shared.model.ParsedLyrics
 import com.gomusicdl.shared.model.PlayMode
+import com.gomusicdl.shared.model.PlaylistSortOrder
+import com.gomusicdl.shared.model.PlaylistSorter
 import com.gomusicdl.shared.model.ResolvedStream
 import com.gomusicdl.shared.model.Song
 import com.gomusicdl.shared.platform.PlatformTime
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 enum class NetworkTransport(val label: String) {
     WIFI("Wi-Fi"),
@@ -149,4 +152,112 @@ fun computePlaybackEnvelopeVolume(
         }
     }
     return vol.coerceIn(0.05f, 1f)
+}
+
+data class PlaybackQueueReorderResult(
+    val queue: List<Song>,
+    val currentIndex: Int,
+)
+
+fun movePlaybackQueueItem(
+    queue: List<Song>,
+    currentIndex: Int,
+    fromIndex: Int,
+    toIndex: Int,
+): PlaybackQueueReorderResult {
+    if (fromIndex !in queue.indices || toIndex !in queue.indices || fromIndex == toIndex) {
+        return PlaybackQueueReorderResult(queue = queue, currentIndex = currentIndex)
+    }
+    val nextQueue = PlaylistSorter.moveItem(queue, fromIndex, toIndex)
+    val nextIndex = when {
+        currentIndex !in queue.indices -> currentIndex
+        currentIndex == fromIndex -> toIndex
+        fromIndex < currentIndex && toIndex >= currentIndex -> currentIndex - 1
+        fromIndex > currentIndex && toIndex <= currentIndex -> currentIndex + 1
+        else -> currentIndex
+    }
+    return PlaybackQueueReorderResult(queue = nextQueue, currentIndex = nextIndex)
+}
+
+fun sortPlaybackQueue(
+    queue: List<Song>,
+    currentIndex: Int,
+    order: PlaylistSortOrder,
+    random: Random = Random.Default,
+): PlaybackQueueReorderResult {
+    if (queue.size <= 1 || order == PlaylistSortOrder.DEFAULT) {
+        return PlaybackQueueReorderResult(queue = queue, currentIndex = currentIndex)
+    }
+    val activeSong = queue.getOrNull(currentIndex)
+    val sorted = PlaylistSorter.sort(queue, order, random)
+    val nextIndex = when {
+        activeSong == null -> currentIndex
+        else -> {
+            val byRef = sorted.indexOfFirst { it === activeSong }
+            if (byRef >= 0) byRef else sorted.indexOfFirst { it.uniqueKey == activeSong.uniqueKey }
+        }
+    }
+    return PlaybackQueueReorderResult(queue = sorted, currentIndex = nextIndex)
+}
+
+data class PlaybackQueuePruneResult(
+    val queue: List<Song>,
+    val currentIndex: Int,
+    val currentSong: Song?,
+    val removedCount: Int,
+    val currentSongRemoved: Boolean,
+)
+
+fun prunePlaybackQueue(
+    queue: List<Song>,
+    currentIndex: Int,
+    currentSong: Song?,
+    removeKeys: Set<String>,
+): PlaybackQueuePruneResult {
+    if (removeKeys.isEmpty()) {
+        return PlaybackQueuePruneResult(
+            queue = queue,
+            currentIndex = currentIndex,
+            currentSong = currentSong,
+            removedCount = 0,
+            currentSongRemoved = false,
+        )
+    }
+    val currentRemoved = currentSong?.uniqueKey in removeKeys
+    var removedBeforeCurrent = 0
+    val remaining = ArrayList<Song>(queue.size)
+    queue.forEachIndexed { idx, item ->
+        if (item.uniqueKey in removeKeys) {
+            if (idx < currentIndex) removedBeforeCurrent++
+        } else {
+            remaining.add(item)
+        }
+    }
+    val removedCount = queue.size - remaining.size
+    if (removedCount == 0 && !currentRemoved) {
+        return PlaybackQueuePruneResult(
+            queue = queue,
+            currentIndex = currentIndex,
+            currentSong = currentSong,
+            removedCount = 0,
+            currentSongRemoved = false,
+        )
+    }
+    val newIdx = when {
+        remaining.isEmpty() -> -1
+        currentIndex < 0 -> 0
+        else -> (currentIndex - removedBeforeCurrent).coerceIn(0, remaining.lastIndex)
+    }
+    val nextCurrent = when {
+        !currentRemoved -> currentSong
+        newIdx in remaining.indices -> remaining[newIdx]
+        else -> null
+    }
+    return PlaybackQueuePruneResult(
+        queue = remaining,
+        currentIndex = newIdx,
+        currentSong = nextCurrent,
+        removedCount = removedCount,
+        currentSongRemoved = currentRemoved,
+    )
 }

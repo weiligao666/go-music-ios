@@ -187,9 +187,11 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
         }
 
         // 2. Try tracker CDN v2 endpoints (works for many tracks & VIP cookies)
+        var previewFallback: ResolvedStream? = null
         for (h in hashes) {
-            val stream = tryFetchTrackerUrl(h)
-            if (stream != null) return stream
+            val stream = tryFetchTrackerUrl(h, song.duration) ?: continue
+            if (!stream.isPreview) return stream
+            if (previewFallback == null) previewFallback = stream
         }
 
         // 3. Fallback: mobile getSongInfo.php (free tracks / standard quality)
@@ -200,10 +202,11 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
             song.id.ifBlank { null },
         ).distinct()
         for (h in fallbackHashes) {
-            val stream = tryFetchMobilePlayInfo(h)
-            if (stream != null) return stream
+            val stream = tryFetchMobilePlayInfo(h, song.duration) ?: continue
+            if (!stream.isPreview) return stream
+            if (previewFallback == null) previewFallback = stream
         }
-        return null
+        return previewFallback
     }
 
     private fun candidateHashes(song: Song, quality: AudioQuality): List<String> {
@@ -296,7 +299,7 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
         }
     }
 
-    private fun tryFetchTrackerUrl(hash: String): ResolvedStream? {
+    private fun tryFetchTrackerUrl(hash: String, expectedDurationSec: Int): ResolvedStream? {
         val urls = listOf(
             "https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download&pid=1&cmd=21&appid=1001&hash=$hash&key=${CryptoUtils.md5Hex(hash + "kgcloudv2")}",
             "http://trackercdn.kugou.com/i/?cmd=4&pid=1&forceDown=0&vip=1&hash=$hash&key=${CryptoUtils.md5Hex(hash + "kgcloud")}",
@@ -311,12 +314,15 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
                     ?: continue
                 val ext = obj.firstStr("extName", "extname").lowercase().ifEmpty { inferExtFromUrl(audioUrl, "mp3") }
                 val br = obj.optInt("bitRate").takeIf { it > 0 } ?: obj.optInt("bitrate")
+                val reportedDur = obj.optInt("timeLength")
+                val isFreePart = obj.optInt("is_free_part", 0) == 1 || obj.optInt("free_part", 0) == 1
                 return ResolvedStream(
                     url = audioUrl,
                     ext = ext,
                     bitrate = if (br > 10000) br / 1000 else br,
                     size = obj.optLong("fileSize"),
                     headers = pcHeaders(),
+                    isPreview = isLikelyPreview(reportedDur, expectedDurationSec, isFreePart),
                 )
             } catch (_: Exception) {
             }
@@ -324,7 +330,7 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
         return null
     }
 
-    private fun tryFetchMobilePlayInfo(hash: String): ResolvedStream? {
+    private fun tryFetchMobilePlayInfo(hash: String, expectedDurationSec: Int): ResolvedStream? {
         return try {
             val text = HttpClientFactory.getString(
                 "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash",
@@ -336,16 +342,30 @@ class KugouProvider(initialCookie: String = "") : MusicProvider {
             if (obj.optInt("errcode") != 0 || url.isEmpty()) return null
             val ext = obj.str("extName").lowercase().ifEmpty { inferExtFromUrl(url, "mp3") }
             val br = obj.optInt("bitRate")
+            val reportedDur = obj.optInt("timeLength")
+            val isFreePart = obj.optInt("is_free_part", 0) == 1 || obj.optInt("privilege", 0) == 10
             ResolvedStream(
                 url = url,
                 ext = ext,
                 bitrate = if (br > 10000) br / 1000 else br,
                 size = obj.optLong("fileSize"),
                 headers = mobileHeaders(),
+                isPreview = isLikelyPreview(reportedDur, expectedDurationSec, isFreePart),
             )
         } catch (_: Exception) {
             null
         }
+    }
+
+    internal fun isLikelyPreview(
+        reportedDurationSec: Int,
+        expectedDurationSec: Int,
+        isFreePart: Boolean,
+    ): Boolean {
+        if (isFreePart) return true
+        return expectedDurationSec >= 120 &&
+            reportedDurationSec in 1..90 &&
+            reportedDurationSec < (expectedDurationSec * 0.6).toInt()
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {

@@ -10,11 +10,12 @@ import com.gomusicdl.shared.data.AudioTagMetadata
 import com.gomusicdl.shared.data.BackupManager
 import com.gomusicdl.shared.data.BackupSummary
 import com.gomusicdl.shared.data.RestoreMergeMode
+import com.gomusicdl.shared.engine.BilingualLyricTranslator
 import com.gomusicdl.shared.engine.CryptoUtils
 import com.gomusicdl.shared.engine.HeartRecommendations
 import com.gomusicdl.shared.engine.MusicAggregator
 import com.gomusicdl.shared.engine.ParsedLinkResult
-import com.gomusicdl.shared.model.AppSettings
+import com.gomusicdl.shared.engine.PodcastProvider
 import com.gomusicdl.shared.model.AudioQuality
 import com.gomusicdl.shared.model.MusicSource
 import com.gomusicdl.shared.model.ParsedLyrics
@@ -27,6 +28,7 @@ import com.gomusicdl.shared.model.ResolvedStream
 import com.gomusicdl.shared.model.Song
 import com.gomusicdl.shared.model.TopList
 import com.gomusicdl.shared.platform.KmpFile
+import com.gomusicdl.shared.platform.PlatformTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -55,19 +57,35 @@ data class FinalizedDownloadResult(
 )
 
 /**
- * Swift-friendly KMP entry point (`GoMusicSdk`) exposing type-safe `async throws` APIs
- * without Objective-C generic Pair erasure or lost Kotlin default arguments.
+ * Swift-friendly KMP entry point (`GoMusicSdk`) exposing type-safe `async` APIs.
  */
 class GoMusicSdk(
     val repository: AppRepository,
     val aggregator: MusicAggregator = MusicAggregator(),
+    storageRootPath: String = "",
 ) {
-    constructor(storageRootPath: String) : this(AppRepository(storageRootPath))
+    constructor(storageRootPath: String) : this(
+        repository = AppRepository(storageRootPath),
+        aggregator = MusicAggregator(),
+        storageRootPath = storageRootPath,
+    )
 
     private val heartRecommendations = HeartRecommendations(aggregator)
 
     init {
+        if (storageRootPath.isNotBlank()) {
+            val cacheDir = KmpFile(storageRootPath).child("cache")
+            PodcastProvider.initDiskCache(cacheDir)
+            BilingualLyricTranslator.initDiskCache(cacheDir)
+        }
         aggregator.updateCookies(repository.cookies.value)
+        val curSettings = repository.settings.value
+        aggregator.updateSodaSigner(curSettings.sodaSignerUrl, curSettings.sodaSignerToken)
+    }
+
+    fun syncSignerFromSettings() {
+        val s = repository.settings.value
+        aggregator.updateSodaSigner(s.sodaSignerUrl, s.sodaSignerToken)
     }
 
     fun setPlatformCookie(sourceId: String, cookie: String) {
@@ -111,13 +129,30 @@ class GoMusicSdk(
         aggregator.resolveStream(song, quality, allowCrossSourceFallback, forceRefresh)
             ?.let { (resolvedSong, stream) -> ResolvedTrackResult(resolvedSong, stream) }
 
-    suspend fun getLyrics(song: Song): ParsedLyrics {
+    /** Stage 1 fast lyrics (returns original/native bilingual lyrics immediately without waiting for machine translation). */
+    suspend fun getLyricsFast(song: Song): ParsedLyrics {
         val override = repository.getLyricOverride(song.uniqueKey)
         if (override != null) {
             val custom = aggregator.getLyricsExact(override.targetSong)
             if (!custom.isEmpty) return custom
         }
         return aggregator.getLyrics(song)
+    }
+
+    /** Full bilingual lyrics (Stage 1 + automatic EN->ZH translation when English lines lack translations). */
+    suspend fun getLyrics(song: Song): ParsedLyrics {
+        val fast = getLyricsFast(song)
+        if (fast.isEmpty) return fast
+        return BilingualLyricTranslator.ensureChineseTranslation(fast, cacheId = song.uniqueKey)
+    }
+
+    suspend fun translateLyricsIfNeeded(lyrics: ParsedLyrics, cacheId: String): ParsedLyrics {
+        if (lyrics.isEmpty) return lyrics
+        return BilingualLyricTranslator.ensureChineseTranslation(lyrics, cacheId = cacheId)
+    }
+
+    suspend fun prewarmPodcasts(count: Int = 3) {
+        aggregator.prewarmPodcasts(count)
     }
 
     suspend fun searchLyricCandidates(keyword: String, limitPerSource: Int): List<Song> =
@@ -163,7 +198,7 @@ class GoMusicSdk(
     suspend fun checkQrLogin(sourceId: String, key: String): QRLoginResult? {
         val res = aggregator.checkQrLogin(sourceId, key)
         if (res != null && res.cookie.isNotBlank()) {
-            repository.setCookie(sourceId, res.cookie)
+            setPlatformCookie(sourceId, res.cookie)
         }
         return res
     }
@@ -181,6 +216,26 @@ class GoMusicSdk(
         return stats
     }
 
+    private fun decryptWorkingFile(rawFile: KmpFile, rawFilePath: String, stream: ResolvedStream): KmpFile {
+        return when (stream.encryptedMode) {
+            "migu_z3d" -> {
+                val decTmp = KmpFile("${rawFilePath}.dec")
+                CryptoUtils.decryptMiguZ3DFile(rawFile, decTmp, stream.decryptKey)
+                decTmp
+            }
+            "soda_cenc" -> {
+                val decTmp = KmpFile("${rawFilePath}.dec")
+                val ok = CryptoUtils.decryptSodaMp4File(rawFile, decTmp, stream.decryptKey)
+                if (!ok) {
+                    decTmp.delete()
+                    throw IllegalStateException("汽水加密音频解密失败（缺少有效 CENC 密钥或容器损坏）")
+                }
+                decTmp
+            }
+            else -> rawFile
+        }
+    }
+
     suspend fun decryptAndTagDownloadedFile(
         rawFilePath: String,
         finalFilePath: String,
@@ -189,20 +244,7 @@ class GoMusicSdk(
         embedTags: Boolean,
     ): String = withContext(Dispatchers.IO) {
         val rawFile = KmpFile(rawFilePath)
-        val workingFile = when (stream.encryptedMode) {
-            "migu_z3d" -> {
-                val decTmp = KmpFile("${rawFilePath}.dec")
-                CryptoUtils.decryptMiguZ3DFile(rawFile, decTmp, stream.decryptKey)
-                decTmp
-            }
-            "soda_cenc" -> {
-                val decBytes = CryptoUtils.decryptSodaMp4(rawFile.readBytes(), stream.decryptKey)
-                val decTmp = KmpFile("${rawFilePath}.dec")
-                decTmp.writeBytes(decBytes)
-                decTmp
-            }
-            else -> rawFile
-        }
+        val workingFile = decryptWorkingFile(rawFile, rawFilePath, stream)
         try {
             val detectedExt = CryptoUtils.detectAudioExt(workingFile, stream.ext.ifBlank { "mp3" })
             val finalFile = KmpFile(finalFilePath)
@@ -229,20 +271,7 @@ class GoMusicSdk(
         exportLrcText: String,
     ): FinalizedDownloadResult = withContext(Dispatchers.IO) {
         val rawFile = KmpFile(rawFilePath)
-        val workingFile = when (stream.encryptedMode) {
-            "migu_z3d" -> {
-                val decTmp = KmpFile("${rawFilePath}.dec")
-                CryptoUtils.decryptMiguZ3DFile(rawFile, decTmp, stream.decryptKey)
-                decTmp
-            }
-            "soda_cenc" -> {
-                val decBytes = CryptoUtils.decryptSodaMp4(rawFile.readBytes(), stream.decryptKey)
-                val decTmp = KmpFile("${rawFilePath}.dec")
-                decTmp.writeBytes(decBytes)
-                decTmp
-            }
-            else -> rawFile
-        }
+        val workingFile = decryptWorkingFile(rawFile, rawFilePath, stream)
         try {
             val detectedExt = CryptoUtils.detectAudioExt(workingFile, stream.ext.ifBlank { "mp3" })
             val outDir = KmpFile(outputDirPath).mkdirs()
@@ -298,6 +327,7 @@ class GoMusicSdk(
         val payload = BackupManager.decodeBackupJson(rawJson, repository.settings.value).getOrThrow()
         val summary = BackupManager.applyRestore(repository, payload, mode, restoreCookies)
         aggregator.updateCookies(repository.cookies.value)
+        syncSignerFromSettings()
         return summary
     }
 
@@ -313,7 +343,7 @@ class GoMusicSdk(
         val cfg = repository.settings.value.webDav
         val json = exportBackupJson(appVersion, includeSensitive)
         val msg = BackupManager.uploadBackupToWebDav(cfg, json).getOrThrow()
-        repository.setLastWebDavBackupMs(com.gomusicdl.shared.platform.PlatformTime.currentTimeMillis())
+        repository.setLastWebDavBackupMs(PlatformTime.currentTimeMillis())
         return msg
     }
 

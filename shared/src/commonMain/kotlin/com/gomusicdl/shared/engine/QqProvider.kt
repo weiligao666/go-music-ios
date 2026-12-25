@@ -138,50 +138,67 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun searchAlbums(keyword: String, limit: Int, page: Int): List<Playlist> {
-        val payload = JSONObject().apply {
-            put("comm", JSONObject().put("ct", 24).put("cv", 0))
-            put(
-                "req",
-                JSONObject()
-                    .put("module", "music.search.SearchCgiService")
-                    .put("method", "DoSearchForQQMusicDesktop")
-                    .put(
-                        "param",
-                        JSONObject()
-                            .put("query", keyword)
-                            .put("search_type", 2)
-                            .put("num_per_page", limit.coerceIn(1, 20))
-                            .put("page_num", page.coerceAtLeast(1))
-                    )
-            )
-        }
-        val text = HttpClientFactory.postJson(
-            url = "https://u.y.qq.com/cgi-bin/musicu.fcg",
-            jsonBody = payload.toString(),
-            headers = headers(),
-            randomIp = true,
-        )
-        val list = JSONObject(text)
-            .optJSONObject("req")?.optJSONObject("data")?.optJSONObject("body")
-            ?.optJSONObject("album")?.optJSONArray("list") ?: return emptyList()
+        val lim = limit.coerceIn(1, 20)
         val out = mutableListOf<Playlist>()
-        list.forEachObject { item ->
-            val mid = item.firstStr("albumMID", "albumMid")
-            if (mid.isEmpty()) return@forEachObject
-            out.add(
-                Playlist(
-                    id = mid,
-                    name = HttpClientFactory.htmlUnescape(item.firstStr("albumName", "name")),
-                    cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg",
-                    trackCount = item.optInt("song_count"),
-                    creator = HttpClientFactory.htmlUnescape(item.firstStr("singerName", "singer_name")),
-                    source = source.id,
-                    link = "https://y.qq.com/n/ryqq/albumDetail/$mid",
-                    isAlbum = true,
-                )
-            )
+        val seenMids = HashSet<String>()
+
+        // 1. Primary: QQ smartbox album search (works reliably without desktop signature)
+        if (page <= 1) {
+            runCatching {
+                val q = HttpClientFactory.urlEncode(keyword)
+                val sbUrl = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?" +
+                    "is_xml=0&format=json&key=$q&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq&needNewCode=0"
+                val raw = HttpClientFactory.getString(sbUrl, headers = headers(), randomIp = true)
+                val items = JSONObject(HttpClientFactory.unwrapJsonp(raw))
+                    .optJSONObject("data")?.optJSONObject("album")?.optJSONArray("itemlist")
+                items?.forEachObject { item ->
+                    val mid = item.str("mid")
+                    val name = HttpClientFactory.htmlUnescape(item.str("name"))
+                    if (mid.isNotEmpty() && name.isNotEmpty() && seenMids.add(mid)) {
+                        val pic = item.str("pic").ensureHttps()
+                            .ifBlank { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg" }
+                            .replace("R180x180", "R300x300")
+                        out.add(
+                            Playlist(
+                                id = mid,
+                                name = name,
+                                cover = pic,
+                                creator = HttpClientFactory.htmlUnescape(item.str("singer")),
+                                source = source.id,
+                                link = "https://y.qq.com/n/ryqq/albumDetail/$mid",
+                                isAlbum = true,
+                            )
+                        )
+                    }
+                }
+            }
         }
-        return out
+
+        // 2. Supplement / paginate from song search album metadata so page >= 1 always returns rich results
+        if (out.size < lim) {
+            runCatching {
+                val songs = searchSongs(keyword, limit = (lim * 2).coerceAtMost(30), page = page)
+                for (s in songs) {
+                    if (out.size >= lim) break
+                    val mid = s.albumId.trim()
+                    val albumName = s.album.trim()
+                    if (mid.isNotEmpty() && albumName.isNotEmpty() && seenMids.add(mid)) {
+                        out.add(
+                            Playlist(
+                                id = mid,
+                                name = albumName,
+                                cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg",
+                                creator = s.artist,
+                                source = source.id,
+                                link = "https://y.qq.com/n/ryqq/albumDetail/$mid",
+                                isAlbum = true,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return out.take(lim)
     }
 
     override fun resolveStream(song: Song, quality: AudioQuality): ResolvedStream? {
@@ -212,6 +229,22 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
 
         val guid = (Random.nextLong(1_000_000_000L, 9_999_999_999L)).toString()
         val uin = extractUin()
+        val reqBody = buildVkeyRequest(mid, candidates, guid, uin)
+        val text = HttpClientFactory.postJson(
+            url = "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            jsonBody = reqBody.toString(),
+            headers = headers(referer = "http://y.qq.com", mobileUa = true),
+            randomIp = true,
+        )
+        return pickStreamFromVkeyResponse(text, mid, candidates)
+    }
+
+    internal fun buildVkeyRequest(
+        mid: String,
+        candidates: List<Triple<String, String, Int>>,
+        guid: String,
+        uin: String,
+    ): JSONObject {
         val filenames = JSONArray()
         val songmids = JSONArray()
         val songtypes = JSONArray()
@@ -220,25 +253,21 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
             songmids.put(mid)
             songtypes.put(0)
         }
-        val reqBody = JSONObject().apply {
+        return JSONObject().apply {
+            put("loginUin", uin)
             put(
                 "comm",
                 JSONObject()
-                    .put("cv", 4747474)
-                    .put("ct", 24)
+                    .put("uin", uin)
                     .put("format", "json")
-                    .put("inCharset", "utf-8")
-                    .put("outCharset", "utf-8")
-                    .put("notice", 0)
-                    .put("platform", "yqq.json")
-                    .put("needNewCode", 1)
-                    .put("uin", uin.toLongOrNull() ?: 0L)
+                    .put("ct", 24)
+                    .put("cv", 0)
             )
             put(
                 "req_1",
                 JSONObject()
-                    .put("module", "music.vkey.GetVkey")
-                    .put("method", "UrlGetVkey")
+                    .put("module", "vkey.GetVkeyServer")
+                    .put("method", "CgiGetVkey")
                     .put(
                         "param",
                         JSONObject()
@@ -252,13 +281,14 @@ class QqProvider(initialCookie: String = "") : MusicProvider {
                     )
             )
         }
-        val text = HttpClientFactory.postJson(
-            url = "https://u.y.qq.com/cgi-bin/musicu.fcg",
-            jsonBody = reqBody.toString(),
-            headers = headers(referer = "http://y.qq.com", mobileUa = true),
-            randomIp = true,
-        )
-        val req1 = JSONObject(text).optJSONObject("req_1") ?: return null
+    }
+
+    internal fun pickStreamFromVkeyResponse(
+        text: String,
+        mid: String,
+        candidates: List<Triple<String, String, Int>>,
+    ): ResolvedStream? {
+        val req1 = runCatching { JSONObject(text).optJSONObject("req_1") }.getOrNull() ?: return null
         val midUrlInfo = req1.optJSONObject("data")?.optJSONArray("midurlinfo") ?: return null
         val purlMap = mutableMapOf<String, String>()
         midUrlInfo.forEachObject { info ->

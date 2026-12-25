@@ -34,7 +34,7 @@ final class AudioCacheStore: @unchecked Sendable {
     }
 
     let rootDirectory: URL
-    private let queue = DispatchQueue(label: "com.gomusicdl.audio-cache-store")
+    private let queue = DispatchQueue(label: "com.gomusic.ios.audio-cache-store")
     private var metaCache: [String: EntryMeta] = [:]
     private var dirtyBytesSincePersist: [String: Int64] = [:]
 

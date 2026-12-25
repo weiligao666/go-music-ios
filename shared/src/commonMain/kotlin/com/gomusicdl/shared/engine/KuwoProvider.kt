@@ -131,41 +131,25 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
         val rid = song.extra["rid"]?.ifBlank { null } ?: song.id
         if (rid.isBlank()) return null
 
-        val brList = when (quality) {
-            AudioQuality.AUTO, AudioQuality.MASTER, AudioQuality.HIRES -> listOf("2000kflac", "flac", "320kmp3", "192kmp3", "128kmp3")
-            AudioQuality.LOSSLESS -> listOf("flac", "320kmp3", "192kmp3", "128kmp3")
-            AudioQuality.HIGH -> listOf("320kmp3", "192kmp3", "128kmp3")
-            AudioQuality.HIGHER -> listOf("192kmp3", "128kmp3")
-            else -> listOf("128kmp3")
-        }
+        val brList = candidateBitrates(quality)
         val randomUser = "C_APK_guanwang_${PlatformTime.currentTimeMillis()}${Random.nextInt(100000, 999999)}"
+        var lowFallback: ResolvedStream? = null
         for (br in brList) {
             try {
                 val url = "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=PC&type=convert_url_with_sign&br=$br&rid=$rid&user=$randomUser"
                 val obj = JSONObject(HttpClientFactory.getString(url, headers = headers(), randomIp = true))
                 val data = obj.optJSONObject("data") ?: continue
-                val audioUrl = data.str("url")
-                if (audioUrl.startsWith("http")) {
-                    val fmt = data.str("format").lowercase().ifEmpty { inferExtFromUrl(audioUrl, if (br.contains("flac")) "flac" else "mp3") }
-                    val actualBr = data.optInt("bitrate").takeIf { it > 0 } ?: when {
-                        br.contains("2000") -> 2000
-                        br.contains("flac") -> 900
-                        br.contains("320") -> 320
-                        br.contains("192") -> 192
-                        else -> 128
-                    }
-                    return ResolvedStream(
-                        url = audioUrl,
-                        ext = fmt,
-                        bitrate = actualBr,
-                        headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME),
-                    )
+                val parsed = parseMobiStream(br, data) ?: continue
+                if (isSevereDowngrade(br, parsed)) {
+                    if (lowFallback == null) lowFallback = parsed
+                    continue
                 }
+                return parsed
             } catch (_: Exception) {
             }
         }
         // Web fallback
-        return try {
+        val webStream = try {
             val webCookie = if (cookie.contains("kw_token")) cookie else "$cookie; kw_token=secret_token"
             val text = HttpClientFactory.getString(
                 "http://www.kuwo.cn/api/v1/www/music/playUrl?mid=$rid&type=music&httpsStatus=1",
@@ -183,6 +167,46 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
         } catch (_: Exception) {
             null
         }
+        return webStream ?: lowFallback
+    }
+
+    internal fun candidateBitrates(quality: AudioQuality): List<String> = when (quality) {
+        AudioQuality.AUTO, AudioQuality.MASTER, AudioQuality.HIRES, AudioQuality.LOSSLESS,
+        AudioQuality.ATMOS, AudioQuality.ATMOS_51, AudioQuality.SPATIAL, AudioQuality.VIVID,
+        AudioQuality.ULTRA -> listOf("2000kflac", "320kmp3", "flac", "192kmp3", "128kmp3")
+        AudioQuality.HIGH -> listOf("320kmp3", "192kmp3", "128kmp3")
+        AudioQuality.HIGHER -> listOf("192kmp3", "128kmp3")
+        else -> listOf("128kmp3")
+    }
+
+    internal fun parseMobiStream(requestedBr: String, data: JSONObject): ResolvedStream? {
+        val audioUrl = data.str("url")
+        if (!audioUrl.startsWith("http")) return null
+        val rawFmt = data.str("format").lowercase()
+        val fmt = rawFmt.ifEmpty { inferExtFromUrl(audioUrl, if (requestedBr.contains("flac")) "flac" else "mp3") }
+        if (fmt in ENCRYPTED_KUWO_FORMATS || audioUrl.substringBefore('?').endsWith(".mflac", ignoreCase = true)) {
+            return null
+        }
+        val reportedBr = data.optInt("bitrate")
+        val actualBr = when {
+            reportedBr in 1..9999 -> reportedBr
+            requestedBr.contains("2000") -> 2000
+            requestedBr.contains("flac") -> 900
+            requestedBr.contains("320") -> 320
+            requestedBr.contains("192") -> 192
+            else -> 128
+        }
+        return ResolvedStream(
+            url = audioUrl,
+            ext = fmt,
+            bitrate = actualBr,
+            headers = mapOf("User-Agent" to HttpClientFactory.UA_CHROME),
+        )
+    }
+
+    internal fun isSevereDowngrade(requestedBr: String, stream: ResolvedStream): Boolean {
+        val requestedHigh = requestedBr.contains("flac") || requestedBr.contains("320")
+        return requestedHigh && stream.bitrate in 1..95
     }
 
     override fun getLyrics(song: Song): ParsedLyrics {
@@ -552,6 +576,10 @@ class KuwoProvider(initialCookie: String = "") : MusicProvider {
     }
 
     companion object {
+        private val ENCRYPTED_KUWO_FORMATS = setOf(
+            "mflac", "mgg", "qmc", "qmc0", "qmc3", "qmcflac", "ncm", "kgm", "kgg",
+        )
+
         private val DEFAULT_KUWO_TOPLISTS = listOf(
             TopList("93", "酷我飙升榜", "", "酷我音乐热度飙升最快单曲", "每日更新", 100, 0, "kuwo", "http://www.kuwo.cn/rankList", "官方榜"),
             TopList("17", "酷我新歌榜", "", "酷我最新发行热门单曲", "每日更新", 100, 0, "kuwo", "http://www.kuwo.cn/rankList", "官方榜"),

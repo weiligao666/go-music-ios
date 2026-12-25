@@ -4,14 +4,15 @@ import com.gomusicdl.shared.auth.WebLoginCatalog
 import com.gomusicdl.shared.data.AppRepository
 import com.gomusicdl.shared.data.AudioMetadataTagger
 import com.gomusicdl.shared.data.AudioTagMetadata
-import com.gomusicdl.shared.data.BackupManager
+import com.gomusicdl.shared.data.DownloadQualityGuards
+import com.gomusicdl.shared.data.LocalAudioDeleter
 import com.gomusicdl.shared.data.OfflinePlaybackMatcher
 import com.gomusicdl.shared.data.RestoreMergeMode
+import com.gomusicdl.shared.engine.BilingualLyricTranslator
 import com.gomusicdl.shared.engine.LyricParser
 import com.gomusicdl.shared.engine.ParsedLinkResult
 import com.gomusicdl.shared.json.JSONArray
 import com.gomusicdl.shared.json.JSONObject
-import com.gomusicdl.shared.model.AppSettings
 import com.gomusicdl.shared.model.AudioQuality
 import com.gomusicdl.shared.model.DownloadStatus
 import com.gomusicdl.shared.model.DownloadTask
@@ -20,27 +21,31 @@ import com.gomusicdl.shared.model.LyricLine
 import com.gomusicdl.shared.model.LyricWord
 import com.gomusicdl.shared.model.MusicSource
 import com.gomusicdl.shared.model.ParsedLyrics
+import com.gomusicdl.shared.model.PlayMode
 import com.gomusicdl.shared.model.Playlist
 import com.gomusicdl.shared.model.PlaylistCategory
+import com.gomusicdl.shared.model.PlaylistSortOrder
+import com.gomusicdl.shared.model.PlaylistSorter
 import com.gomusicdl.shared.model.QRLoginSession
 import com.gomusicdl.shared.model.ResolvedStream
+import com.gomusicdl.shared.model.SavedPlaybackState
 import com.gomusicdl.shared.model.Song
 import com.gomusicdl.shared.model.TopList
 import com.gomusicdl.shared.platform.KmpFile
 import com.gomusicdl.shared.platform.PlatformTime
 import com.gomusicdl.shared.player.NetworkQualityPolicy
 import com.gomusicdl.shared.player.NetworkTransport
+import com.gomusicdl.shared.player.movePlaybackQueueItem
+import com.gomusicdl.shared.player.prunePlaybackQueue
+import com.gomusicdl.shared.player.sortPlaybackQueue
 
 /**
  * Swift 专用窄接口。
  *
  * 设计约束（Apple 端 XCFramework 边界）：
- * 1) 所有公开函数的参数与返回值只用 `String` / `Int` / `Long` / `Boolean` / `Double` / `String?`，
- *    不使用 Kotlin 泛型、枚举、data class、函数类型、Map —— 这些在 Objective-C 头里会退化或无法映射；
- * 2) 全部返回**信封 JSON**：`{"ok":true,"data":...}` / `{"ok":false,"error":"..."}`，
- *    Swift 侧只需一个 `BridgeEnvelope<T>` 解码器；
- * 3) 内部异常一律被捕获并转成 `ok:false`，不让 Kotlin 异常跨越 ObjC 边界（K/N 要求 `@Throws` 才安全，
- *    而 `@Throws` 无法覆盖所有 `Throwable`）。
+ * 1) 所有公开函数的参数与返回值只用 `String` / `Int` / `Long` / `Boolean` / `Double` / `String?`；
+ * 2) 全部返回信封 JSON：`{"ok":true,"data":...}` / `{"ok":false,"error":"..."}`；
+ * 3) 内部异常一律被捕获并转成 `ok:false`，不让 Kotlin 异常跨越 ObjC 边界。
  */
 class IosBridge(storageRootPath: String) {
 
@@ -57,6 +62,7 @@ class IosBridge(storageRootPath: String) {
     fun saveSettingsJson(rawJson: String): String = guard {
         val incoming = AppRepository.jsonToSettings(JSONObject(rawJson), repository.settings.value)
         repository.updateSettings { incoming }
+        sdk.syncSignerFromSettings()
         true
     }
 
@@ -111,7 +117,20 @@ class IosBridge(storageRootPath: String) {
         arr
     }
 
-    // ───────────────────────── 搜索 / 详情 ─────────────────────────
+    fun sortOrdersJson(): String = guard {
+        val arr = JSONArray()
+        PlaylistSortOrder.entries.forEach { order ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", order.name)
+                    put("label", order.label)
+                },
+            )
+        }
+        arr
+    }
+
+    // ───────────────────────── 搜索 / 详情 / 播客 ─────────────────────────
 
     suspend fun searchSongsJson(
         keyword: String,
@@ -145,6 +164,7 @@ class IosBridge(storageRootPath: String) {
 
     suspend fun playlistDetailJson(sourceId: String, playlistId: String): String = guard {
         val detail = sdk.getPlaylistDetail(sourceId, playlistId) ?: return@guard null
+        repository.updateBoundPlaylistMeta(detail.playlist)
         JSONObject().apply {
             put("playlist", AppRepository.playlistToJson(detail.playlist))
             put("songs", songsToJsonArray(detail.songs))
@@ -188,7 +208,12 @@ class IosBridge(storageRootPath: String) {
         playlistsToJson(sdk.getUserPlaylists(sourceId))
     }
 
-    // ───────────────────────── 播放地址 / 歌词 ─────────────────────────
+    suspend fun prewarmPodcastsJson(count: Int): String = guard {
+        sdk.prewarmPodcasts(count.coerceIn(1, 6))
+        true
+    }
+
+    // ───────────────────────── 播放地址 / 双语歌词 / 调词 ─────────────────────────
 
     suspend fun resolveStreamJson(
         songJson: String,
@@ -206,24 +231,58 @@ class IosBridge(storageRootPath: String) {
         }
     }
 
+    /** 完整双语歌词（下载内嵌打标或单次拿齐时使用） */
     suspend fun lyricsJson(songJson: String): String = guard {
         val song = AppRepository.jsonToSong(JSONObject(songJson))
         lyricsToJson(sdk.getLyrics(song))
+    }
+
+    /** 阶段一快速歌词：即刻返回英文原文（或原生双语字幕），标注 needsTranslation 供阶段二无缝补齐 */
+    suspend fun lyricsFastJson(songJson: String): String = guard {
+        val song = AppRepository.jsonToSong(JSONObject(songJson))
+        lyricsToJson(sdk.getLyricsFast(song))
+    }
+
+    /** 阶段二异步英译中补齐：传入阶段一的 lyricsJson，输出带中文翻译的 lyricsJson */
+    suspend fun translateLyricsJson(rawLyricsJson: String, cacheId: String): String = guard {
+        val parsed = jsonToLyrics(JSONObject(rawLyricsJson))
+        lyricsToJson(sdk.translateLyricsIfNeeded(parsed, cacheId))
     }
 
     suspend fun searchLyricCandidatesJson(keyword: String, limitPerSource: Int): String = guard {
         songsToJson(sdk.searchLyricCandidates(keyword, limitPerSource))
     }
 
+    fun lyricOffsetMsJson(songKey: String): String = guard {
+        JSONObject().apply {
+            put("offsetMs", repository.getLyricOffsetMs(songKey))
+            put("hasCustomOverride", repository.getLyricOverride(songKey) != null)
+        }
+    }
+
+    fun setLyricOffsetMs(songKey: String, offsetMs: Long): String = guard {
+        repository.setLyricOffsetMs(songKey, offsetMs)
+        true
+    }
+
+    fun setLyricOverrideJson(songKey: String, targetSongJson: String): String = guard {
+        val target = AppRepository.jsonToSong(JSONObject(targetSongJson))
+        repository.setLyricOverride(songKey, target)
+        true
+    }
+
+    fun clearLyricOverride(songKey: String): String = guard {
+        repository.clearLyricOverride(songKey)
+        true
+    }
+
     suspend fun heartJson(seedJson: String, excludedJson: String, limit: Int): String = guard {
         val seed = AppRepository.jsonToSong(JSONObject(seedJson))
-        val excluded = parseStringList(excludedJson).mapNotNull { raw ->
-            runCatching { AppRepository.jsonToSong(JSONObject(raw)) }.getOrNull()
-        }
+        val excluded = parseSongListOrStringArray(excludedJson)
         songsToJson(sdk.recommendHeartSongs(seed, excluded, limit))
     }
 
-    // ───────────────────────── 链接解析 ─────────────────────────
+    // ───────────────────────── 链接解析 & RSS 订阅 ─────────────────────────
 
     suspend fun parseLinkJson(rawInput: String): String = guard {
         when (val parsed = sdk.parseLink(rawInput)) {
@@ -241,16 +300,35 @@ class IosBridge(storageRootPath: String) {
     }
 
     suspend fun parsePlaylistLinkJson(rawInput: String, preferredSourceId: String): String = guard {
-        val preferred = if (preferredSourceId.isBlank()) {
-            null
-        } else {
-            MusicSource.fromId(preferredSourceId)
-        }
+        val preferred = if (preferredSourceId.isBlank()) null else MusicSource.fromId(preferredSourceId)
         val detail = sdk.parsePlaylistLink(rawInput, preferred) ?: return@guard null
         JSONObject().apply {
             put("playlist", AppRepository.playlistToJson(detail.playlist))
             put("songs", songsToJsonArray(detail.songs))
         }
+    }
+
+    /** 解析并永久订阅播客 RSS / Apple Podcasts 链接（或绑定平台歌单链接） */
+    suspend fun bindPlaylistFromLinkJson(rawInput: String, preferredSourceId: String): String = guard {
+        val preferred = if (preferredSourceId.isBlank()) null else MusicSource.fromId(preferredSourceId)
+        val detail = sdk.parsePlaylistLink(rawInput, preferred) ?: return@guard null
+        repository.addBoundPlaylist(detail.playlist)
+        JSONObject().apply {
+            put("playlist", AppRepository.playlistToJson(detail.playlist))
+            put("songs", songsToJsonArray(detail.songs))
+        }
+    }
+
+    fun addBoundPlaylistJson(playlistJson: String): String = guard {
+        val playlist = AppRepository.jsonToPlaylist(JSONObject(playlistJson))
+            ?: throw IllegalArgumentException("无效歌单/播客对象")
+        repository.addBoundPlaylist(playlist)
+        playlistsToJson(repository.boundPlaylists.value)
+    }
+
+    fun removeBoundPlaylistJson(sourceId: String, playlistId: String): String = guard {
+        repository.removeBoundPlaylist(sourceId, playlistId)
+        playlistsToJson(repository.boundPlaylists.value)
     }
 
     // ───────────────────────── 登录 ─────────────────────────
@@ -314,7 +392,6 @@ class IosBridge(storageRootPath: String) {
         }
     }
 
-    /** WKWebView 抓到 cookie 后由 Swift 调这个落库；返回是否被判定为已登录。 */
     fun commitWebLoginCookiesJson(sourceId: String, rawCookieHeadersJson: String): String = guard {
         val source = MusicSource.fromId(sourceId) ?: return@guard null
         val result = sdk.evaluateWebLoginCookies(source, parseStringList(rawCookieHeadersJson))
@@ -357,6 +434,11 @@ class IosBridge(storageRootPath: String) {
         true
     }
 
+    fun setManualPlatformListenSeconds(sourceId: String, manualSeconds: Long): String = guard {
+        repository.setManualPlatformListenSeconds(sourceId, manualSeconds)
+        AppRepository.listeningStatsToJson(repository.listeningStats.value)
+    }
+
     // ───────────────────────── 收藏 / 歌单 / 历史 ─────────────────────────
 
     fun favoritesJson(): String = guard { songsToJsonArray(repository.favorites.value) }
@@ -368,6 +450,27 @@ class IosBridge(storageRootPath: String) {
             put("favorite", nowFavorite)
             put("count", repository.favorites.value.size)
         }
+    }
+
+    fun addFavoritesBatchJson(songsJson: String): String = guard {
+        val added = repository.addFavoritesBatch(parseSongList(songsJson))
+        JSONObject().apply {
+            put("added", added)
+            put("count", repository.favorites.value.size)
+        }
+    }
+
+    fun removeFavoritesBatchJson(songKeysJson: String): String = guard {
+        val removed = repository.removeFavoritesBatch(parseStringList(songKeysJson).toSet())
+        JSONObject().apply {
+            put("removed", removed)
+            put("count", repository.favorites.value.size)
+        }
+    }
+
+    fun reorderFavoritesJson(songsJson: String): String = guard {
+        repository.reorderFavorites(parseSongList(songsJson))
+        songsToJsonArray(repository.favorites.value)
     }
 
     fun isFavoriteJson(songJson: String): String = guard {
@@ -416,6 +519,16 @@ class IosBridge(storageRootPath: String) {
         true
     }
 
+    fun removeSongsFromCollectionJson(collectionId: Long, songKeysJson: String): String = guard {
+        val removed = repository.removeSongsFromCollection(collectionId, parseStringList(songKeysJson).toSet())
+        JSONObject().apply { put("removed", removed) }
+    }
+
+    fun reorderCollectionSongsJson(collectionId: Long, songsJson: String): String = guard {
+        repository.reorderCollectionSongs(collectionId, parseSongList(songsJson))
+        songsToJsonArray(repository.getCollectionSongs(collectionId))
+    }
+
     fun boundPlaylistsJson(): String = guard { playlistsToJson(repository.boundPlaylists.value) }
 
     fun searchHistoryJson(): String = guard { JSONArray(repository.searchHistory.value) }
@@ -430,7 +543,179 @@ class IosBridge(storageRootPath: String) {
         true
     }
 
-    // ───────────────────────── 下载 / 打标 / 离线匹配 ─────────────────────────
+    // ───────────────────────── 播放队列持久化与独立排序 / 调序 ─────────────────────────
+
+    fun loadPlaybackStateJson(): String = guard {
+        val saved = repository.loadPlaybackState()
+        JSONObject().apply {
+            put("queue", songsToJsonArray(saved.queue))
+            put("currentIndex", saved.currentIndex)
+            put("positionMs", saved.positionMs)
+            put("playMode", saved.playMode.name)
+            put("playbackSpeed", saved.playbackSpeed.toDouble())
+        }
+    }
+
+    fun savePlaybackStateJson(
+        queueJson: String,
+        currentIndex: Int,
+        positionMs: Long,
+        playMode: String,
+        playbackSpeed: Double,
+    ): String = guard {
+        val songs = parseSongList(queueJson)
+        val mode = PlayMode.entries.firstOrNull { it.name.equals(playMode, ignoreCase = true) } ?: PlayMode.ORDER
+        repository.savePlaybackState(
+            SavedPlaybackState(
+                queue = songs,
+                currentIndex = currentIndex,
+                positionMs = positionMs.coerceAtLeast(0L),
+                playMode = mode,
+                playbackSpeed = playbackSpeed.toFloat().coerceIn(0.5f, 2.0f),
+            )
+        )
+        true
+    }
+
+    fun savePlaybackPosition(songKey: String, positionMs: Long): String = guard {
+        repository.savePlaybackPosition(songKey, positionMs)
+        true
+    }
+
+    fun sortQueueJson(queueJson: String, currentIndex: Int, orderId: String): String = guard {
+        val queue = parseSongList(queueJson)
+        val order = parseSortOrder(orderId)
+        val result = sortPlaybackQueue(queue = queue, currentIndex = currentIndex, order = order)
+        JSONObject().apply {
+            put("queue", songsToJsonArray(result.queue))
+            put("currentIndex", result.currentIndex)
+        }
+    }
+
+    fun moveQueueItemJson(queueJson: String, currentIndex: Int, fromIndex: Int, toIndex: Int): String = guard {
+        val queue = parseSongList(queueJson)
+        val result = movePlaybackQueueItem(
+            queue = queue,
+            currentIndex = currentIndex,
+            fromIndex = fromIndex,
+            toIndex = toIndex,
+        )
+        JSONObject().apply {
+            put("queue", songsToJsonArray(result.queue))
+            put("currentIndex", result.currentIndex)
+        }
+    }
+
+    fun pruneQueueJson(
+        queueJson: String,
+        currentIndex: Int,
+        currentSongJson: String,
+        removeKeysJson: String,
+    ): String = guard {
+        val queue = parseSongList(queueJson)
+        val currentSong = if (currentSongJson.isBlank()) {
+            queue.getOrNull(currentIndex)
+        } else {
+            runCatching { AppRepository.jsonToSong(JSONObject(currentSongJson)) }.getOrNull()
+        }
+        val removeKeys = parseStringList(removeKeysJson).toSet()
+        val pruned = prunePlaybackQueue(
+            queue = queue,
+            currentIndex = currentIndex,
+            currentSong = currentSong,
+            removeKeys = removeKeys,
+        )
+        JSONObject().apply {
+            put("queue", songsToJsonArray(pruned.queue))
+            put("currentIndex", pruned.currentIndex)
+            if (pruned.currentSong != null) {
+                put("currentSong", AppRepository.songToJson(pruned.currentSong))
+            }
+            put("removedCount", pruned.removedCount)
+            put("currentSongRemoved", pruned.currentSongRemoved)
+        }
+    }
+
+    fun sortSongsJson(songsJson: String, orderId: String): String = guard {
+        val songs = parseSongList(songsJson)
+        songsToJsonArray(PlaylistSorter.sort(songs, parseSortOrder(orderId)))
+    }
+
+    fun filterSongsJson(songsJson: String, query: String): String = guard {
+        val songs = parseSongList(songsJson)
+        songsToJsonArray(PlaylistSorter.filterSongs(songs, query))
+    }
+
+    // ───────────────────────── 下载 / 打标 / 音质守卫 / 本地音频管理 ─────────────────────────
+
+    fun checkDownloadFileGuardJson(
+        fileBytes: Long,
+        ext: String,
+        expectedDurationSec: Int,
+        isPreview: Boolean,
+    ): String = guard {
+        val suspicious = DownloadQualityGuards.isSuspiciouslySmallFile(
+            fileBytes = fileBytes,
+            ext = ext,
+            expectedDurationSec = expectedDurationSec,
+            isPreview = isPreview,
+        )
+        JSONObject().apply {
+            put("suspicious", suspicious)
+        }
+    }
+
+    fun formatQualityBadge(ext: String, bitrateKbps: Int): String = guard {
+        DownloadQualityGuards.formatDownloadQualityBadge(ext, bitrateKbps)
+    }
+
+    fun scanLocalAudioJson(searchDirsJson: String): String = guard {
+        val dirs = parseStringList(searchDirsJson).filter { it.isNotBlank() }.map { KmpFile(it) }
+        val tasks = repository.loadDownloadHistory().map { rebaseTaskForSearchDirs(it, dirs) }
+        val localSongs = LocalAudioDeleter.scanLocalAudioDirectories(dirs, tasks)
+        songsToJsonArray(localSongs)
+    }
+
+    fun buildLocalDeleteConfirmMessage(songsJson: String): String = guard {
+        LocalAudioDeleter.buildDeleteConfirmMessage(parseSongList(songsJson))
+    }
+
+    /**
+     * 物理删除沙盒内单曲或批量本地音频（含同名 .lrc），并自动联动清理收藏、最近播放与全部自建歌单。
+     */
+    fun deleteLocalSongsJson(songsJson: String): String = guard {
+        val targets = parseSongList(songsJson)
+        val outcome = LocalAudioDeleter.deleteLocalSongs(targets)
+        val deletedKeys = HashSet<String>()
+        val deletedPaths = HashSet<String>()
+        outcome.deletedSongs.forEach { song ->
+            deletedKeys.add(song.uniqueKey)
+            val originSrc = song.extra["origin_source"].orEmpty()
+            val originId = song.extra["origin_id"].orEmpty()
+            if (originSrc.isNotBlank() && originId.isNotBlank()) {
+                deletedKeys.add("$originSrc::$originId")
+            }
+            song.extra["file_path"]?.takeIf { it.isNotBlank() }?.let { deletedPaths.add(it) }
+        }
+        if (deletedKeys.isNotEmpty()) {
+            repository.purgeDeletedSongs(deletedKeys)
+        }
+        val failedKeys = outcome.failedSongs.map { it.uniqueKey }
+        JSONObject().apply {
+            put("deletedKeys", JSONArray(deletedKeys.toList()))
+            put("deletedPaths", JSONArray(deletedPaths.toList()))
+            put("failedKeys", JSONArray(failedKeys))
+            put("deletedCount", outcome.deletedSongs.size)
+            put("failedCount", outcome.failedSongs.size)
+            put("toast", outcome.toastMessage)
+        }
+    }
+
+    fun purgeDeletedSongsJson(songKeysJson: String): String = guard {
+        val keys = parseStringList(songKeysJson).filter { it.isNotBlank() }.toSet()
+        repository.purgeDeletedSongs(keys)
+        true
+    }
 
     suspend fun decryptAndTagJson(
         rawFilePath: String,
@@ -461,9 +746,6 @@ class IosBridge(storageRootPath: String) {
         }
     }
 
-    /**
-     * 完整下载落盘流水线：解密（migu_z3d / soda_cenc）→ 嗅探真实扩展名 → 写入标题/歌手/专辑/歌词/封面标签 → 可选导出同名 .lrc。
-     */
     suspend fun finalizeDownloadJson(
         rawFilePath: String,
         outputDirPath: String,
@@ -633,7 +915,7 @@ class IosBridge(storageRootPath: String) {
         return arr
     }
 
-    private fun playlistsToJson(playlists: List<Playlist>): Any {
+    private fun playlistsToJson(playlists: List<Playlist>): JSONArray {
         val arr = JSONArray()
         playlists.forEach { arr.put(AppRepository.playlistToJson(it)) }
         return arr
@@ -650,6 +932,9 @@ class IosBridge(storageRootPath: String) {
         put("source", top.source)
         put("link", top.link)
         put("group", top.group)
+        val ex = JSONObject()
+        top.extra.forEach { (k, v) -> ex.put(k, v) }
+        put("extra", ex)
     }
 
     private fun categoryToJson(category: PlaylistCategory): JSONObject = JSONObject().apply {
@@ -709,7 +994,45 @@ class IosBridge(storageRootPath: String) {
             put("lines", arr)
             put("rawLrc", lyrics.rawLrc)
             put("isEmpty", lyrics.isEmpty)
+            put("isTimed", lyrics.isTimed)
+            put("needsTranslation", BilingualLyricTranslator.needsChineseTranslation(lyrics.lines))
         }
+    }
+
+    private fun jsonToLyrics(obj: JSONObject): ParsedLyrics {
+        val arr = obj.optJSONArray("lines") ?: JSONArray()
+        val lines = ArrayList<LyricLine>(arr.length())
+        for (i in 0 until arr.length()) {
+            val l = arr.optJSONObject(i) ?: continue
+            val wordsArr = l.optJSONArray("words")
+            val words = if (wordsArr != null && wordsArr.length() > 0) {
+                List(wordsArr.length()) { wi ->
+                    val w = wordsArr.optJSONObject(wi) ?: JSONObject()
+                    LyricWord(
+                        startMs = w.optLong("startMs"),
+                        endMs = w.optLong("endMs"),
+                        text = w.optString("text"),
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            lines.add(
+                LyricLine(
+                    startMs = l.optLong("startMs"),
+                    endMs = l.optLong("endMs"),
+                    text = l.optString("text"),
+                    translation = l.optString("translation"),
+                    romaji = l.optString("romaji"),
+                    words = words,
+                )
+            )
+        }
+        return ParsedLyrics(
+            lines = lines,
+            rawLrc = obj.optString("rawLrc"),
+            isTimed = obj.optBoolean("isTimed", true),
+        )
     }
 
     private fun streamToJson(stream: ResolvedStream): JSONObject = JSONObject().apply {
@@ -720,6 +1043,7 @@ class IosBridge(storageRootPath: String) {
         put("encryptedMode", stream.encryptedMode)
         put("decryptKey", stream.decryptKey)
         put("preview", stream.isPreview)
+        put("backupUrls", JSONArray(stream.backupUrls))
         val headers = JSONObject()
         stream.headers.forEach { (k, v) -> headers.put(k, v) }
         put("headers", headers)
@@ -729,12 +1053,19 @@ class IosBridge(storageRootPath: String) {
         val headersObj = obj.optJSONObject("headers") ?: JSONObject()
         val headers = LinkedHashMap<String, String>()
         headersObj.keySet().forEach { key -> headers[key] = headersObj.optString(key) }
+        val backupArr = obj.optJSONArray("backupUrls")
+        val backups = if (backupArr != null) {
+            (0 until backupArr.length()).mapNotNull { backupArr.optString(it).takeIf { u -> u.isNotBlank() } }
+        } else {
+            emptyList()
+        }
         return ResolvedStream(
             url = obj.optString("url"),
             ext = obj.optString("ext", "mp3"),
             bitrate = obj.optInt("bitrate"),
             size = obj.optLong("size"),
             headers = headers,
+            backupUrls = backups,
             encryptedMode = obj.optString("encryptedMode"),
             decryptKey = obj.optString("decryptKey"),
             isPreview = obj.optBoolean("preview"),
@@ -764,6 +1095,10 @@ class IosBridge(storageRootPath: String) {
             ?: repository.settings.value.defaultQuality
     }
 
+    private fun parseSortOrder(raw: String): PlaylistSortOrder =
+        PlaylistSortOrder.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+            ?: PlaylistSortOrder.DEFAULT
+
     private fun parseRestoreMode(raw: String): RestoreMergeMode =
         if (raw.equals("overwrite", ignoreCase = true)) RestoreMergeMode.OVERWRITE else RestoreMergeMode.MERGE
 
@@ -782,6 +1117,24 @@ class IosBridge(storageRootPath: String) {
         for (index in 0 until arr.length()) {
             val obj = arr.optJSONObject(index) ?: continue
             runCatching { AppRepository.jsonToSong(obj) }.getOrNull()?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun parseSongListOrStringArray(rawJson: String): List<Song> {
+        if (rawJson.isBlank()) return emptyList()
+        val arr = JSONArray(rawJson)
+        val out = ArrayList<Song>(arr.length())
+        for (index in 0 until arr.length()) {
+            val obj = arr.optJSONObject(index)
+            if (obj != null) {
+                runCatching { AppRepository.jsonToSong(obj) }.getOrNull()?.let { out.add(it) }
+            } else {
+                val rawStr = arr.optString(index)
+                if (rawStr.isNotBlank()) {
+                    runCatching { AppRepository.jsonToSong(JSONObject(rawStr)) }.getOrNull()?.let { out.add(it) }
+                }
+            }
         }
         return out
     }
@@ -807,6 +1160,9 @@ class IosBridge(storageRootPath: String) {
         put("savedUri", task.savedUri)
         put("lyricPath", task.lyricPath)
         put("ext", task.ext)
+        put("resolvedBitrate", task.resolvedBitrate)
+        put("resolvedSource", task.resolvedSource)
+        put("qualityBadge", DownloadQualityGuards.formatDownloadQualityBadge(task.ext, task.resolvedBitrate))
         put("message", task.message)
         put("warning", task.warning)
         put("createdAt", task.createdAt)
@@ -830,16 +1186,14 @@ class IosBridge(storageRootPath: String) {
             savedUri = obj.optString("savedUri"),
             lyricPath = obj.optString("lyricPath"),
             ext = obj.optString("ext"),
+            resolvedBitrate = obj.optInt("resolvedBitrate", 0),
+            resolvedSource = obj.optString("resolvedSource"),
             message = obj.optString("message"),
             warning = obj.optString("warning"),
             createdAt = obj.optLong("createdAt", PlatformTime.currentTimeMillis()),
         )
     }
 
-    /**
-     * iOS 侧载每 7 天重签或覆盖安装时，沙盒容器 UUID 可能变化。
-     * 若历史记录中的旧绝对路径不存在，则在当前容器搜索目录里按文件名自动重绑定。
-     */
     private fun rebaseTaskForSearchDirs(task: DownloadTask, dirs: List<KmpFile>): DownloadTask {
         if (task.savedPath.isBlank() || dirs.isEmpty()) return task
         val oldFile = KmpFile(task.savedPath)
@@ -860,9 +1214,6 @@ class IosBridge(storageRootPath: String) {
             lyricPath = rebasedLyric,
         )
     }
-
-    // ───────────────────────── 一次性常量 ─────────────────────────
-
 }
 
 private val MUSIC_SOURCE_LIST: List<MusicSource> = buildList {

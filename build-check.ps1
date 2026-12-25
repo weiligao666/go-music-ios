@@ -5,9 +5,9 @@ param(
 
 $ErrorActionPreference = "Continue"
 $env:KONAN_DATA_DIR = "D:\gradle-cache\konan"
-Set-Location "D:\artical download\deepseek-harness\REA\go-music-dl-ios"
+Set-Location "D:\artical download\deepseek-harness\REA\go-music-ios"
 
-$log = "D:\artical download\deepseek-harness\REA\go-music-dl-ios\build\check.log"
+$log = "D:\artical download\deepseek-harness\REA\go-music-ios\build\check.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
 
 # Fail fast instead of hanging on unreachable hosts (this machine cannot resolve maven.pkg.jetbrains.space).
@@ -26,6 +26,6 @@ $raw = & .\gradlew.bat @argList *>&1 | Out-String
 Write-Output "=== EXIT: $LASTEXITCODE ==="
 $errors = ($raw -split "`r?`n") | Where-Object { $_ -match '^e: ' }
 Write-Output "=== ERROR COUNT: $($errors.Count) ==="
-$errors | Select-Object -First 60 | ForEach-Object { $_ -replace 'e: file:///D:/artical%20download/deepseek-harness/REA/go-music-dl-ios/shared/src/', '' }
+$errors | Select-Object -First 60 | ForEach-Object { $_ -replace 'e: file:///D:/artical%20download/deepseek-harness/REA/go-music-ios/shared/src/', '' }
 Write-Output "=== BUILD RESULT ==="
 ($raw -split "`r?`n") | Where-Object { $_ -match '^BUILD |^> |^\* What went wrong' } | Select-Object -Last 25

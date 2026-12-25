@@ -346,6 +346,16 @@ object WebLoginCatalog {
             },
         )
 
+        MusicSource.PODCAST -> WebLoginSpec(
+            source = source,
+            loginUrl = "https://podcasts.apple.com/",
+            preferDesktopUa = false,
+            cookieUrls = listOf("https://podcasts.apple.com"),
+            loginHint = "英文播客源完全免登录使用，可在「发现 → 英文播客 → 我的订阅」直接粘贴 RSS 订阅地址",
+            authKeyDescription = "无需登录",
+            isAuthenticated = { false },
+        )
+
         MusicSource.LOCAL -> WebLoginSpec(
             source = source,
             loginUrl = "",

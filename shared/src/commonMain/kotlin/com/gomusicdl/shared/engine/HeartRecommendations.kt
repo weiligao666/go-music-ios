@@ -61,7 +61,9 @@ suspend fun recommendHeartTracks(
     val target = limit.coerceIn(0, 50)
     if (target == 0) return emptyList()
     val selected = settings.selectedSearchSources.mapNotNull(MusicSource::fromId).toSet()
-    val eligible = MusicSource.onlineSources.filter { it in selected && it != MusicSource.APPLE }
+    val eligible = MusicSource.onlineSources.filter {
+        it in selected && it != MusicSource.APPLE && it != MusicSource.PODCAST
+    }
     if (eligible.isEmpty()) return emptyList()
     val seedSource = MusicSource.fromId(seed.source)
     val ranker = HeartRanker(seed, favorites, recents, excluded, settings, eligible.toSet())

@@ -851,6 +851,242 @@ object CryptoUtils {
         return out
     }
 
+    private data class FileMp4Box(
+        val type: String,
+        val start: Long,
+        val headerSize: Int,
+        val size: Long,
+    ) {
+        val dataStart: Long get() = start + headerSize
+        val end: Long get() = start + size
+    }
+
+    private fun readFullyAt(handle: okio.FileHandle, offset: Long, dst: ByteArray, length: Int = dst.size): Boolean {
+        var done = 0
+        while (done < length) {
+            val n = handle.read(offset + done, dst, done, length - done)
+            if (n <= 0) return false
+            done += n
+        }
+        return true
+    }
+
+    private fun readFileBoxHeader(handle: okio.FileHandle, pos: Long, limit: Long): FileMp4Box? {
+        if (pos + 8 > limit) return null
+        val hdr = ByteArray(16)
+        if (!readFullyAt(handle, pos, hdr, 8)) return null
+        var size = readU32BE(hdr, 0)
+        var headerSize = 8
+        if (size == 1L) {
+            if (pos + 16 > limit || !readFullyAt(handle, pos + 8, hdr, 8)) return null
+            val hi = readU32BE(hdr, 0)
+            val lo = readU32BE(hdr, 4)
+            size = (hi shl 32) or lo
+            headerSize = 16
+        } else if (size == 0L) {
+            size = limit - pos
+        }
+        if (size < headerSize || pos + size > limit) return null
+        return FileMp4Box(ByteEncoding.decodeIso88591(hdr, 4, 4), pos, headerSize, size)
+    }
+
+    private fun iterFileBoxes(handle: okio.FileHandle, start: Long, end: Long): List<FileMp4Box> {
+        val boxes = ArrayList<FileMp4Box>()
+        var ptr = start
+        var guard = 0
+        while (ptr + 8 <= end && guard++ < 100_000) {
+            val box = readFileBoxHeader(handle, ptr, end) ?: break
+            boxes.add(box)
+            if (box.size <= 0) break
+            ptr = box.end
+        }
+        return boxes
+    }
+
+    private fun findFileBoxRecursive(
+        handle: okio.FileHandle,
+        start: Long,
+        end: Long,
+        targetType: String,
+        depth: Int = 0,
+    ): FileMp4Box? {
+        if (depth > 8) return null
+        for (box in iterFileBoxes(handle, start, end)) {
+            if (box.type == targetType) return box
+            val childStart = when (box.type) {
+                "moov", "trak", "mdia", "minf", "stbl", "sinf", "schi" -> box.dataStart
+                "stsd" -> box.dataStart + 8
+                "enca", "mp4a", "alac", "fLaC" -> box.dataStart + 28
+                else -> -1L
+            }
+            if (childStart in box.dataStart until box.end) {
+                val found = findFileBoxRecursive(handle, childStart, box.end, targetType, depth + 1)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun decryptFileRange(
+        handle: okio.FileHandle,
+        ctr: AesCtrStream,
+        start: Long,
+        length: Long,
+        inBuf: ByteArray,
+    ): Boolean {
+        var off = start
+        val end = start + length
+        while (off < end) {
+            val n = minOf(inBuf.size.toLong(), end - off).toInt()
+            if (!readFullyAt(handle, off, inBuf, n)) return false
+            ctr.updateInPlace(inBuf, 0, n)
+            handle.write(off, inBuf, 0, n)
+            off += n
+        }
+        return true
+    }
+
+    fun decryptSodaMp4File(input: com.gomusicdl.shared.platform.KmpFile, output: com.gomusicdl.shared.platform.KmpFile, playAuth: String): Boolean {
+        if (!input.exists() || input.length() < 16L || playAuth.isBlank()) return false
+        val ok = try {
+            val key = sodaExtractAesKey(playAuth)
+            output.delete()
+            com.gomusicdl.shared.data.AudioMetadataTagger.streamCopy(input, output)
+            output.useReadWriteHandle { handle ->
+                val fileLen = handle.size()
+                val topBoxes = iterFileBoxes(handle, 0L, fileLen)
+                val moov = topBoxes.firstOrNull { it.type == "moov" } ?: return@useReadWriteHandle false
+                val mdat = topBoxes.firstOrNull { it.type == "mdat" } ?: return@useReadWriteHandle false
+                val stbl = findFileBoxRecursive(handle, moov.dataStart, moov.end, "stbl") ?: return@useReadWriteHandle false
+                val stsd = findFileBoxRecursive(handle, stbl.dataStart, stbl.end, "stsd") ?: return@useReadWriteHandle false
+                val stsz = findFileBoxRecursive(handle, stbl.dataStart, stbl.end, "stsz") ?: return@useReadWriteHandle false
+
+                if (stsd.end - stsd.dataStart > 8L * 1024 * 1024) return@useReadWriteHandle false
+                val stsdBytes = ByteArray((stsd.end - stsd.dataStart).toInt())
+                if (!readFullyAt(handle, stsd.dataStart, stsdBytes)) return@useReadWriteHandle false
+                var encaPos = -1
+                var origFmt: ByteArray? = null
+                for (p in 0..stsdBytes.size - 4) {
+                    if (encaPos < 0 && stsdBytes[p] == 'e'.code.toByte() && stsdBytes[p + 1] == 'n'.code.toByte() &&
+                        stsdBytes[p + 2] == 'c'.code.toByte() && stsdBytes[p + 3] == 'a'.code.toByte()
+                    ) {
+                        encaPos = p
+                    }
+                    if (p + 8 <= stsdBytes.size && stsdBytes[p] == 'f'.code.toByte() && stsdBytes[p + 1] == 'r'.code.toByte() &&
+                        stsdBytes[p + 2] == 'm'.code.toByte() && stsdBytes[p + 3] == 'a'.code.toByte()
+                    ) {
+                        origFmt = stsdBytes.copyOfRange(p + 4, p + 8)
+                    }
+                }
+                val senc = findFileBoxRecursive(handle, moov.dataStart, moov.end, "senc")
+                if (encaPos < 0) return@useReadWriteHandle senc == null
+                if (senc == null) return@useReadWriteHandle false
+
+                if (stsz.dataStart + 12 > stsz.end) return@useReadWriteHandle false
+                val stszHead = ByteArray(12)
+                if (!readFullyAt(handle, stsz.dataStart, stszHead)) return@useReadWriteHandle false
+                val sampleSizeFixed = readU32BE(stszHead, 4).toInt()
+                val sampleCount = readU32BE(stszHead, 8).toInt()
+                if (sampleCount < 0 || sampleCount > 1_000_000) return@useReadWriteHandle false
+                val sampleSizes = IntArray(sampleCount)
+                if (sampleSizeFixed != 0) {
+                    if (sampleSizeFixed < 0) return@useReadWriteHandle false
+                    sampleSizes.fill(sampleSizeFixed)
+                } else {
+                    val sizeBytes = ByteArray(sampleCount * 4)
+                    if (stsz.dataStart + 12 + sizeBytes.size > stsz.end) return@useReadWriteHandle false
+                    if (!readFullyAt(handle, stsz.dataStart + 12, sizeBytes)) return@useReadWriteHandle false
+                    for (i in 0 until sampleCount) {
+                        val sz = readU32BE(sizeBytes, i * 4).toInt()
+                        if (sz < 0) return@useReadWriteHandle false
+                        sampleSizes[i] = sz
+                    }
+                }
+
+                val tenc = findFileBoxRecursive(handle, stbl.dataStart, stbl.end, "tenc")
+                var ivSize = 8
+                if (tenc != null && tenc.dataStart + 7 < tenc.end) {
+                    val b = ByteArray(1)
+                    if (readFullyAt(handle, tenc.dataStart + 7, b)) {
+                        val v = b[0].toInt() and 0xFF
+                        if (v == 8 || v == 16) ivSize = v
+                    }
+                }
+
+                if (senc.end - senc.dataStart > 32L * 1024 * 1024) return@useReadWriteHandle false
+                val sencBytes = ByteArray((senc.end - senc.dataStart).toInt())
+                if (!readFullyAt(handle, senc.dataStart, sencBytes)) return@useReadWriteHandle false
+                if (sencBytes.size < 8) return@useReadWriteHandle false
+                val sencFlags = readU32BE(sencBytes, 0).toInt() and 0x00FFFFFF
+                val hasSubsamples = (sencFlags and 0x02) != 0
+                val sencCount = readU32BE(sencBytes, 4).toInt()
+                if (sencCount <= 0 || sencCount > 1_000_000) return@useReadWriteHandle false
+                var sPtr = 8
+                val sencIvs = ArrayList<ByteArray>(minOf(sencCount, sampleCount))
+                val sencSubs = ArrayList<List<Pair<Int, Int>>>(minOf(sencCount, sampleCount))
+                for (i in 0 until sencCount) {
+                    if (sPtr + ivSize > sencBytes.size) break
+                    val iv = sencBytes.copyOfRange(sPtr, sPtr + ivSize)
+                    sPtr += ivSize
+                    sencIvs.add(iv)
+                    if (hasSubsamples && sPtr + 2 <= sencBytes.size) {
+                        val subCount = readU16BE(sencBytes, sPtr)
+                        sPtr += 2
+                        val subs = ArrayList<Pair<Int, Int>>(subCount)
+                        for (j in 0 until subCount) {
+                            if (sPtr + 6 > sencBytes.size) break
+                            val clear = readU16BE(sencBytes, sPtr)
+                            val enc = readU32BE(sencBytes, sPtr + 2).toInt()
+                            sPtr += 6
+                            subs.add(clear to enc)
+                        }
+                        sencSubs.add(subs)
+                    } else {
+                        sencSubs.add(emptyList())
+                    }
+                }
+                if (sencIvs.isEmpty()) return@useReadWriteHandle false
+
+                val inBuf = ByteArray(64 * 1024)
+                var readPtr = mdat.dataStart
+                for (i in sampleSizes.indices) {
+                    val len = sampleSizes[i]
+                    if (readPtr + len > mdat.end) return@useReadWriteHandle false
+                    if (i < sencIvs.size && len > 0) {
+                        val fullIv = ByteArray(16)
+                        sencIvs[i].copyInto(fullIv, destinationOffset = 0, startIndex = 0, endIndex = minOf(16, sencIvs[i].size))
+                        val ctr = AesCtrStream(key, fullIv)
+                        val subs = sencSubs[i]
+                        if (subs.isEmpty()) {
+                            if (!decryptFileRange(handle, ctr, readPtr, len.toLong(), inBuf)) return@useReadWriteHandle false
+                        } else {
+                            var pos = readPtr
+                            val sampleEnd = readPtr + len
+                            for ((clear, enc) in subs) {
+                                pos = minOf(pos + clear, sampleEnd)
+                                val encLen = minOf(enc.toLong(), sampleEnd - pos).toInt()
+                                if (encLen > 0) {
+                                    if (!decryptFileRange(handle, ctr, pos, encLen.toLong(), inBuf)) return@useReadWriteHandle false
+                                    pos += encLen
+                                }
+                            }
+                        }
+                    }
+                    readPtr += len
+                }
+
+                val orig = origFmt ?: ByteEncoding.encodeAscii("mp4a")
+                handle.write(stsd.dataStart + encaPos, orig, 0, 4)
+                handle.flush()
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) runCatching { output.delete() }
+        return ok
+    }
+
     // --- 7. Qianqian, Jamendo, JOOX Signing ---
 
     const val QIANQIAN_APP_ID = "16073360"

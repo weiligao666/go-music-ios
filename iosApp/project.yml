@@ -1,6 +1,6 @@
 name: GoMusic
 options:
-  bundleIdPrefix: com.gomusicdl
+  bundleIdPrefix: com.gomusic
   deploymentTarget:
     iOS: "16.0"
   createIntermediateGroups: true
@@ -28,12 +28,12 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.gomusicdl.gomusic
+        PRODUCT_BUNDLE_IDENTIFIER: com.gomusic.ios
         PRODUCT_NAME: GoMusic
         INFOPLIST_FILE: GoMusic/Info.plist
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.8.9"
+        CURRENT_PROJECT_VERSION: "189"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CLANG_ENABLE_MODULES: YES
         SWIFT_EMIT_LOC_STRINGS: YES

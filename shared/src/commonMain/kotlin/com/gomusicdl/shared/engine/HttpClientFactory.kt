@@ -97,6 +97,7 @@ object HttpClientFactory {
         followRedirects: Boolean = true,
         connectTimeoutMs: Long = 15_000L,
         readTimeoutMs: Long = 30_000L,
+        maxBodyBytes: Int? = null,
     ): PlatformHttpResponse {
         return PlatformHttp.execute(
             PlatformHttpRequest(
@@ -106,6 +107,7 @@ object HttpClientFactory {
                 followRedirects = followRedirects,
                 connectTimeoutMs = connectTimeoutMs,
                 readTimeoutMs = readTimeoutMs,
+                maxBodyBytes = maxBodyBytes,
             )
         )
     }
@@ -273,6 +275,42 @@ object HttpClientFactory {
      * Percent-encodes a URL query/path value matching `URLEncoder.encode(v, "UTF-8").replace("+", "%20")`.
      */
     fun urlEncode(value: String): String = percentEncodeUtf8(value, spaceAsPlus = false)
+
+    fun urlDecode(value: String): String {
+        if (value.isEmpty() || (!value.contains('%') && !value.contains('+'))) return value
+        val inBytes = value.encodeToByteArray()
+        val out = ByteArray(inBytes.size)
+        var i = 0
+        var o = 0
+        while (i < inBytes.size) {
+            val b = inBytes[i].toInt() and 0xFF
+            if (b == '+'.code) {
+                out[o++] = ' '.code.toByte()
+                i++
+            } else if (b == '%'.code && i + 2 < inBytes.size) {
+                val hi = hexDigit(inBytes[i + 1].toInt() and 0xFF)
+                val lo = hexDigit(inBytes[i + 2].toInt() and 0xFF)
+                if (hi >= 0 && lo >= 0) {
+                    out[o++] = ((hi shl 4) or lo).toByte()
+                    i += 3
+                } else {
+                    out[o++] = b.toByte()
+                    i++
+                }
+            } else {
+                out[o++] = b.toByte()
+                i++
+            }
+        }
+        return out.copyOf(o).decodeToString()
+    }
+
+    private fun hexDigit(c: Int): Int = when (c) {
+        in '0'.code..'9'.code -> c - '0'.code
+        in 'a'.code..'f'.code -> c - 'a'.code + 10
+        in 'A'.code..'F'.code -> c - 'A'.code + 10
+        else -> -1
+    }
 
     private fun formUrlEncodeComponent(value: String): String = percentEncodeUtf8(value, spaceAsPlus = true)
 

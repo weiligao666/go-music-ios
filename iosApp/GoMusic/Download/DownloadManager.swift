@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
-    nonisolated static let backgroundSessionIdentifier = "com.gomusicdl.ios.bgdownload"
+    nonisolated static let backgroundSessionIdentifier = "com.gomusic.ios.bgdownload"
 
     @Published private(set) var tasks: [DownloadTaskDTO] = []
 

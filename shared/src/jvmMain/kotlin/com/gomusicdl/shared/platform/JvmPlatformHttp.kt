@@ -81,6 +81,7 @@ actual object PlatformHttp {
             code = resp.code,
             body = bytes,
             headers = resp.headers.toMultimap(),
+            finalUrl = resp.request.url.toString(),
         )
     }
 

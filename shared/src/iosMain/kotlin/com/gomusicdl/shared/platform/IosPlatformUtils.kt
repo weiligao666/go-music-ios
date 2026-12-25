@@ -90,3 +90,6 @@ actual class PlatformLock actual constructor() {
         lock.unlock()
     }
 }
+
+actual fun <T> runBlockingIo(block: suspend kotlinx.coroutines.CoroutineScope.() -> T): T =
+    kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Default, block)

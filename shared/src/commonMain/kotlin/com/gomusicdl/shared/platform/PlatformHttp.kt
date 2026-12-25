@@ -16,6 +16,7 @@ class PlatformHttpResponse(
     val code: Int,
     val body: ByteArray,
     val headers: Map<String, List<String>>,
+    val finalUrl: String = "",
 ) {
     val isSuccessful: Boolean get() = code in 200..299
 

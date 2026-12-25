@@ -8,7 +8,7 @@ final class NetworkMonitor: @unchecked Sendable {
     static let transportDidChangeNotification = Notification.Name("GoMusicNetworkTransportDidChange")
 
     private let monitor = NWPathMonitor()
-    private let queue = DispatchQueue(label: "com.gomusicdl.network-monitor")
+    private let queue = DispatchQueue(label: "com.gomusic.ios.network-monitor")
     private let lock = NSLock()
 
     private var _transport: String = "wifi"

@@ -34,9 +34,25 @@ class KmpFile(val path: Path) {
             return if (dot > 0 && dot < n.lastIndex) n.substring(dot + 1) else ""
         }
 
+    val nameWithoutExtension: String
+        get() {
+            val n = path.name
+            val dot = n.lastIndexOf('.')
+            return if (dot > 0) n.substring(0, dot) else n
+        }
+
+    val parent: KmpFile? get() = path.parent?.let { KmpFile(it) }
+
     fun child(childName: String): KmpFile = KmpFile(path / childName)
 
     fun exists(): Boolean = platformFileSystem.exists(path)
+
+    fun isDirectory(): Boolean = platformFileSystem.metadataOrNull(path)?.isDirectory == true
+
+    fun lastModifiedAtMs(): Long = platformFileSystem.metadataOrNull(path)?.lastModifiedAtMillis ?: 0L
+
+    fun listChildren(): List<KmpFile> =
+        runCatching { platformFileSystem.list(path).map { KmpFile(it) } }.getOrDefault(emptyList())
 
     fun length(): Long = platformFileSystem.metadataOrNull(path)?.size ?: 0L
 
@@ -95,6 +111,11 @@ class KmpFile(val path: Path) {
 
     inline fun <T> useReadOnlyHandle(block: (FileHandle) -> T): T =
         platformFileSystem.openReadOnly(path).use(block)
+
+    inline fun <T> useReadWriteHandle(block: (FileHandle) -> T): T {
+        ensureParentDirs()
+        return platformFileSystem.openReadWrite(path).use(block)
+    }
 
     override fun toString(): String = path.toString()
 

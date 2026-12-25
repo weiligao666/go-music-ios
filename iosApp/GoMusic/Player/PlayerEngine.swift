@@ -48,7 +48,7 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
     let headers: [String: String]
     let cacheKeyHash: String
 
-    let loaderQueue = DispatchQueue(label: "com.gomusicdl.stream-loader")
+    let loaderQueue = DispatchQueue(label: "com.gomusic.ios.stream-loader")
     private lazy var delegateQueue: OperationQueue = {
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1

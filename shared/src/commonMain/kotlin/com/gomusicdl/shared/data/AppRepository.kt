@@ -22,6 +22,7 @@ import com.gomusicdl.shared.model.Playlist
 import com.gomusicdl.shared.model.SavedPlaybackState
 import com.gomusicdl.shared.model.Song
 import com.gomusicdl.shared.model.SplashCoverMode
+import com.gomusicdl.shared.model.SurroundPreset
 import com.gomusicdl.shared.model.ThemeMode
 import com.gomusicdl.shared.model.WebDavConfig
 import com.gomusicdl.shared.platform.KmpFile
@@ -273,6 +274,18 @@ class AppRepository(storageRootDir: KmpFile) {
             saveSongList("recent.json", next)
         }
         removed
+    }
+
+    /**
+     * Purges deleted local song keys across Favorites, Recent Played, and all Local Collections.
+     */
+    fun purgeDeletedSongs(songKeys: Set<String>) {
+        if (songKeys.isEmpty()) return
+        removeFavoritesBatch(songKeys)
+        removeRecentPlayedBatch(songKeys)
+        _collections.value.forEach { col ->
+            removeSongsFromCollection(col.id, songKeys)
+        }
     }
 
     // --- Local Collections (自建歌单) ---
@@ -766,6 +779,8 @@ class AppRepository(storageRootDir: KmpFile) {
                     savedUri = obj.optString("savedUri"),
                     lyricPath = obj.optString("lyricPath"),
                     ext = obj.optString("ext"),
+                    resolvedBitrate = obj.optInt("resolvedBitrate"),
+                    resolvedSource = obj.optString("resolvedSource"),
                     message = restoredMsg,
                     warning = obj.optString("warning"),
                     createdAt = obj.optLong("createdAt"),
@@ -789,6 +804,8 @@ class AppRepository(storageRootDir: KmpFile) {
                     .put("savedUri", t.savedUri)
                     .put("lyricPath", t.lyricPath)
                     .put("ext", t.ext)
+                    .put("resolvedBitrate", t.resolvedBitrate)
+                    .put("resolvedSource", t.resolvedSource)
                     .put("message", t.message)
                     .put("warning", t.warning)
                     .put("createdAt", t.createdAt)
@@ -1018,6 +1035,7 @@ class AppRepository(storageRootDir: KmpFile) {
             put("exportLyricsLrc", s.exportLyricsLrc)
             put("embedMetadata", s.embedMetadata)
             put("skipExistingFiles", s.skipExistingFiles)
+            put("allowPreviewDownload", s.allowPreviewDownload)
             put("downloadDirMode", s.downloadDirMode.value)
             put("autoSwitchSource", s.autoSwitchSource)
             put("filterVersionKeywords", s.filterVersionKeywords)
@@ -1035,14 +1053,20 @@ class AppRepository(storageRootDir: KmpFile) {
             put("eqPreset", s.eqPreset.value)
             put("eqBandLevelsMb", JSONArray(s.normalizedEqBands))
             put("bassBoostStrength", s.bassBoostStrength)
+            put("surroundEnabled", s.surroundEnabled)
+            put("surroundPreset", s.surroundPreset.value)
+            put("surroundStrength", s.normalizedSurroundStrength)
             put("volumeLevelingEnabled", s.volumeLevelingEnabled)
             put("smoothFadeEnabled", s.smoothFadeEnabled)
+            put("autoPlayOnLaunch", s.autoPlayOnLaunch)
             put("crossfadeDurationSec", s.crossfadeDurationSec)
             put("themeMode", s.themeMode.value)
             put("appIconPreset", s.appIconPreset.value)
-            put("splashCoverMode", if (s.splashCoverMode == SplashCoverMode.CUSTOM) SplashCoverMode.GIRL.value else s.splashCoverMode.value)
+            put("splashCoverMode", if (s.splashCoverMode == SplashCoverMode.CUSTOM) SplashCoverMode.WAVE.value else s.splashCoverMode.value)
             put("customAppName", s.customAppName)
             put("selectedSearchSources", JSONArray(s.selectedSearchSources.toList()))
+            put("autoCheckUpdates", s.autoCheckUpdates)
+            put("ignoredUpdateVersion", s.ignoredUpdateVersion)
             val davObj = JSONObject()
                 .put("enabled", s.webDav.enabled)
                 .put("url", s.webDav.url)
@@ -1099,11 +1123,12 @@ class AppRepository(storageRootDir: KmpFile) {
                 wifiPlayQuality = if (obj.has("wifiPlayQuality")) AudioQuality.normalize(obj.optString("wifiPlayQuality")) else fallback.wifiPlayQuality,
                 cellularPlayQuality = if (obj.has("cellularPlayQuality")) AudioQuality.normalize(obj.optString("cellularPlayQuality")) else fallback.cellularPlayQuality,
                 wifiOnlyDownload = obj.optBoolean("wifiOnlyDownload", fallback.wifiOnlyDownload),
-                audioCacheMaxMb = obj.optInt("audioCacheMaxMb", fallback.audioCacheMaxMb).coerceIn(128, 4096),
+                audioCacheMaxMb = obj.optInt("audioCacheMaxMb", fallback.audioCacheMaxMb).coerceIn(64, 4096),
                 filenameTemplate = obj.optString("filenameTemplate", fallback.filenameTemplate).ifBlank { fallback.filenameTemplate },
                 exportLyricsLrc = obj.optBoolean("exportLyricsLrc", fallback.exportLyricsLrc),
                 embedMetadata = obj.optBoolean("embedMetadata", fallback.embedMetadata),
                 skipExistingFiles = obj.optBoolean("skipExistingFiles", fallback.skipExistingFiles),
+                allowPreviewDownload = obj.optBoolean("allowPreviewDownload", fallback.allowPreviewDownload),
                 downloadDirMode = if (obj.has("downloadDirMode")) DownloadDirMode.fromValue(obj.optString("downloadDirMode")) else fallback.downloadDirMode,
                 autoSwitchSource = obj.optBoolean("autoSwitchSource", fallback.autoSwitchSource),
                 filterVersionKeywords = obj.optBoolean("filterVersionKeywords", fallback.filterVersionKeywords),
@@ -1124,8 +1149,12 @@ class AppRepository(storageRootDir: KmpFile) {
                 eqPreset = eqPreset,
                 eqBandLevelsMb = eqBands,
                 bassBoostStrength = obj.optInt("bassBoostStrength", fallback.bassBoostStrength).coerceIn(0, 1000),
+                surroundEnabled = obj.optBoolean("surroundEnabled", fallback.surroundEnabled),
+                surroundPreset = if (obj.has("surroundPreset")) SurroundPreset.fromValue(obj.optString("surroundPreset")) else fallback.surroundPreset,
+                surroundStrength = obj.optInt("surroundStrength", fallback.surroundStrength).coerceIn(0, 100),
                 volumeLevelingEnabled = obj.optBoolean("volumeLevelingEnabled", fallback.volumeLevelingEnabled),
                 smoothFadeEnabled = obj.optBoolean("smoothFadeEnabled", fallback.smoothFadeEnabled),
+                autoPlayOnLaunch = obj.optBoolean("autoPlayOnLaunch", fallback.autoPlayOnLaunch),
                 crossfadeDurationSec = obj.optInt("crossfadeDurationSec", fallback.crossfadeDurationSec).coerceIn(0, 10),
                 themeMode = if (obj.has("themeMode")) ThemeMode.fromValue(obj.optString("themeMode")) else fallback.themeMode,
                 appIconPreset = if (obj.has("appIconPreset")) AppIconPreset.fromValue(obj.optString("appIconPreset")) else fallback.appIconPreset,
@@ -1136,6 +1165,8 @@ class AppRepository(storageRootDir: KmpFile) {
                 sodaSignerUrl = obj.optString("sodaSignerUrl", "").ifBlank { fallback.sodaSignerUrl },
                 sodaSignerToken = obj.optString("sodaSignerToken", "").ifBlank { fallback.sodaSignerToken },
                 selectedSearchSources = sources,
+                autoCheckUpdates = obj.optBoolean("autoCheckUpdates", fallback.autoCheckUpdates),
+                ignoredUpdateVersion = obj.optString("ignoredUpdateVersion", fallback.ignoredUpdateVersion),
             )
         }
     }

@@ -1,5 +1,6 @@
 package com.gomusicdl.shared.engine
 
+import com.gomusicdl.shared.json.JSONObject
 import com.gomusicdl.shared.model.AudioQuality
 import com.gomusicdl.shared.model.MusicSource
 import com.gomusicdl.shared.model.Playlist
@@ -8,31 +9,76 @@ import com.gomusicdl.shared.model.QRLoginSession
 import com.gomusicdl.shared.model.QRLoginStatus
 import com.gomusicdl.shared.model.ResolvedStream
 import com.gomusicdl.shared.model.Song
-import com.gomusicdl.shared.json.JSONObject
-import com.gomusicdl.shared.platform.PlatformText
 import com.gomusicdl.shared.platform.PlatformTime
 import kotlin.concurrent.Volatile
 
 class BilibiliProvider(initialCookie: String = "") : MusicProvider {
+
     override val source: MusicSource = MusicSource.BILIBILI
 
     @Volatile
-    private var cookie: String = initialCookie.trim().ifEmpty { DEFAULT_COOKIE }
+    private var userCookie: String = initialCookie.trim()
+
+    @Volatile
+    private var dynamicGuestCookie: String = ""
 
     override fun updateCookie(cookie: String) {
-        this.cookie = cookie.trim().ifEmpty { DEFAULT_COOKIE }
+        this.userCookie = cookie.trim()
     }
 
-    private fun headers(): Map<String, String> = mapOf(
+    private fun hasSessData(): Boolean =
+        userCookie.contains("SESSDATA=") && !userCookie.contains("SESSDATA=your_sessdata")
+
+    private fun guestSearchCookie(): String {
+        if (dynamicGuestCookie.isNotBlank()) return dynamicGuestCookie
+        val fresh = runCatching {
+            val raw = HttpClientFactory.getString(
+                "https://api.bilibili.com/x/frontend/finger/spi",
+                headers = mapOf(
+                    "User-Agent" to HttpClientFactory.UA_CHROME,
+                    "Referer" to "https://www.bilibili.com/",
+                ),
+            )
+            val data = JSONObject(raw).optJSONObject("data")
+            val b3 = data?.str("b_3").orEmpty()
+            val b4 = data?.str("b_4").orEmpty()
+            when {
+                b3.isNotEmpty() && b4.isNotEmpty() -> "buvid3=$b3; buvid4=$b4;"
+                b3.isNotEmpty() -> "buvid3=$b3;"
+                else -> ""
+            }
+        }.getOrDefault("")
+        if (fresh.isNotBlank()) {
+            dynamicGuestCookie = fresh
+            return fresh
+        }
+        return FALLBACK_SEARCH_COOKIE
+    }
+
+    private fun searchHeaders(): Map<String, String> = mapOf(
         "User-Agent" to HttpClientFactory.UA_CHROME,
         "Referer" to "https://www.bilibili.com/",
-        "Cookie" to cookie,
+        "Cookie" to userCookie.ifBlank { guestSearchCookie() },
     )
+
+    private fun playHeaders(includeCookie: Boolean): Map<String, String> = buildMap {
+        put("User-Agent", HttpClientFactory.UA_CHROME)
+        put("Referer", "https://www.bilibili.com/")
+        if (includeCookie && userCookie.isNotBlank()) {
+            put("Cookie", userCookie)
+        }
+    }
 
     override fun searchSongs(keyword: String, limit: Int, page: Int): List<Song> {
         val q = HttpClientFactory.urlEncode(keyword)
         val url = "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=$q&page=${page.coerceAtLeast(1)}&page_size=${limit.coerceIn(1, 20)}"
-        val arr = JSONObject(HttpClientFactory.getString(url, headers = headers()))
+        val text = try {
+            HttpClientFactory.getString(url, headers = searchHeaders())
+        } catch (_: Exception) {
+            dynamicGuestCookie = ""
+            HttpClientFactory.getString(url, headers = searchHeaders())
+        }
+        val arr = JSONObject(text)
             .optJSONObject("data")?.optJSONArray("result") ?: return emptyList()
         val songs = mutableListOf<Song>()
         arr.forEachObject { item ->
@@ -40,19 +86,18 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
             if (bvid.isEmpty()) return@forEachObject
             val title = HttpClientFactory.stripHtmlTags(item.str("title"))
             val author = item.str("author")
-            val cover = item.str("pic").ensureHttps()
-            val duration = parseBiliDuration(item.str("duration"))
+            val pic = item.str("pic").ensureHttps()
+            val durSec = parseBiliDuration(item.str("duration"))
             songs.add(
                 Song(
                     id = bvid,
                     name = title,
                     artist = author,
                     album = bvid,
-                    duration = duration,
-                    bitrate = 192,
+                    duration = durSec,
                     source = source.id,
                     ext = "m4a",
-                    cover = cover,
+                    cover = pic,
                     link = "https://www.bilibili.com/video/$bvid",
                     extra = mapOf("bvid" to bvid),
                 )
@@ -70,25 +115,24 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
             cid = fetchFirstCid(bvid) ?: return null
         }
 
-        val hasSess = cookie.contains("SESSDATA=") && !cookie.contains("SESSDATA=your_sessdata")
-        val fnval = if (hasSess) 4048 else 80
-        val playUrl = "https://api.bilibili.com/x/player/playurl?fnval=$fnval&qn=127&bvid=$bvid&cid=$cid"
-        val data = JSONObject(HttpClientFactory.getString(playUrl, headers = headers()))
-            .optJSONObject("data") ?: return null
+        val hasSess = hasSessData()
+        val data = fetchPlayUrlData(bvid, cid, useLoginCookie = hasSess)
+            ?: (if (hasSess) fetchPlayUrlData(bvid, cid, useLoginCookie = false) else null)
+            ?: return null
         val dash = data.optJSONObject("dash")
-        val candidates = mutableListOf<Triple<Int, String, String>>() // (bitrateKbps, ext, url)
+        val candidates = mutableListOf<Triple<Int, String, List<String>>>()
         if (dash != null) {
-            val flacAudio = dash.optJSONObject("flac")?.optJSONObject("audio")
-            val flacUrl = flacAudio?.firstStr("baseUrl", "base_url").orEmpty()
-            if (flacUrl.isNotEmpty()) candidates.add(Triple(1500, "flac", flacUrl))
-
+            dash.optJSONObject("flac")?.optJSONObject("audio")?.let { flacAudio ->
+                val urls = extractCandidateUrls(flacAudio)
+                if (urls.isNotEmpty()) candidates.add(Triple(1500, "flac", urls))
+            }
             dash.optJSONObject("dolby")?.optJSONArray("audio")?.forEachObject { a ->
-                val u = a.firstStr("baseUrl", "base_url")
-                if (u.isNotEmpty()) candidates.add(Triple(640, "m4a", u))
+                val urls = extractCandidateUrls(a)
+                if (urls.isNotEmpty()) candidates.add(Triple(640, "m4a", urls))
             }
             dash.optJSONArray("audio")?.forEachObject { a ->
-                val u = a.firstStr("baseUrl", "base_url")
-                if (u.isEmpty()) return@forEachObject
+                val urls = extractCandidateUrls(a)
+                if (urls.isEmpty()) return@forEachObject
                 val id = a.optInt("id")
                 val br = when (id) {
                     30280 -> 192
@@ -96,7 +140,7 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
                     30216 -> 64
                     else -> (a.optInt("bandwidth") / 1000).coerceAtLeast(64)
                 }
-                candidates.add(Triple(br, "m4a", u))
+                candidates.add(Triple(br, "m4a", urls))
             }
         }
         val picked = when (quality) {
@@ -106,22 +150,49 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
         }
         if (picked != null) {
             return ResolvedStream(
-                url = picked.third,
+                url = picked.third.first(),
                 ext = picked.second,
                 bitrate = picked.first,
                 headers = mapOf("Referer" to "https://www.bilibili.com/", "User-Agent" to HttpClientFactory.UA_CHROME),
+                backupUrls = picked.third.drop(1),
             )
         }
-        val durl = data.optJSONArray("durl")?.optJSONObject(0)?.str("url").orEmpty()
-        if (durl.isNotEmpty()) {
+        val durlObj = data.optJSONArray("durl")?.optJSONObject(0)
+        val durlList = durlObj?.let { extractDurlUrls(it) }.orEmpty()
+        if (durlList.isNotEmpty()) {
             return ResolvedStream(
-                url = durl,
+                url = durlList.first(),
                 ext = "mp4",
                 bitrate = 128,
                 headers = mapOf("Referer" to "https://www.bilibili.com/", "User-Agent" to HttpClientFactory.UA_CHROME),
+                backupUrls = durlList.drop(1),
             )
         }
         return null
+    }
+
+    internal fun extractCandidateUrls(obj: JSONObject): List<String> = buildList {
+        val base = obj.firstStr("baseUrl", "base_url")
+        if (base.startsWith("http")) add(base)
+        for (key in listOf("backupUrl", "backup_url")) {
+            val arr = obj.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).trim()
+                if (u.startsWith("http") && u !in this) add(u)
+            }
+        }
+    }
+
+    private fun extractDurlUrls(obj: JSONObject): List<String> = buildList {
+        val primary = obj.str("url")
+        if (primary.startsWith("http")) add(primary)
+        val backups = obj.optJSONArray("backup_url")
+        if (backups != null) {
+            for (i in 0 until backups.length()) {
+                val u = backups.optString(i).trim()
+                if (u.startsWith("http") && u !in this) add(u)
+            }
+        }
     }
 
     override fun getSongById(songId: String): Song? {
@@ -147,7 +218,6 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
     }
 
     override fun getPlaylistDetail(playlistId: String): Pair<Playlist, List<Song>>? {
-        // Supports multi-P video or UGC season via BVID
         val bvid = playlistId.substringBefore('?').substringBefore('|')
         val data = fetchViewData(bvid) ?: return null
         val owner = data.optJSONObject("owner")?.str("name").orEmpty()
@@ -270,9 +340,23 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
         return QRLoginResult(source.id, key, status, data.str("message").ifBlank { status.label }, rawCookie)
     }
 
+    private fun fetchPlayUrlData(bvid: String, cid: String, useLoginCookie: Boolean): JSONObject? {
+        return try {
+            val fnval = if (useLoginCookie) 4048 else 80
+            val playUrl = "https://api.bilibili.com/x/player/playurl?fnval=$fnval&qn=127&fourk=1&bvid=$bvid&cid=$cid"
+            JSONObject(HttpClientFactory.getString(playUrl, headers = playHeaders(includeCookie = useLoginCookie)))
+                .optJSONObject("data")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun fetchViewData(bvid: String): JSONObject? {
         return try {
-            val text = HttpClientFactory.getString("https://api.bilibili.com/x/web-interface/view?bvid=$bvid", headers = headers())
+            val text = HttpClientFactory.getString(
+                "https://api.bilibili.com/x/web-interface/view?bvid=$bvid",
+                headers = playHeaders(includeCookie = hasSessData()),
+            )
             JSONObject(text).optJSONObject("data")
         } catch (_: Exception) {
             null
@@ -295,6 +379,6 @@ class BilibiliProvider(initialCookie: String = "") : MusicProvider {
     }
 
     companion object {
-        private const val DEFAULT_COOKIE = "buvid3=2E109C72-251F-3827-FA8E-921FA0D7EC5291319infoc;"
+        private const val FALLBACK_SEARCH_COOKIE = "buvid3=2E109C72-251F-3827-FA8E-921FA0D7EC5291319infoc;"
     }
 }

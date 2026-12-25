@@ -13,6 +13,7 @@ import platform.Foundation.NSError
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieAcceptPolicy
 import platform.Foundation.NSHTTPURLResponse
+import platform.Foundation.NSMutableData
 import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSNumber
 import platform.Foundation.NSURL
@@ -20,8 +21,15 @@ import platform.Foundation.NSURLRequest
 import platform.Foundation.NSURLResponse
 import platform.Foundation.NSURLSession
 import platform.Foundation.NSURLSessionConfiguration
+import platform.Foundation.NSURLSessionDataDelegateProtocol
+import platform.Foundation.NSURLSessionDataTask
+import platform.Foundation.NSURLSessionResponseAllow
+import platform.Foundation.NSURLSessionResponseCancel
+import platform.Foundation.NSURLSessionResponseDisposition
 import platform.Foundation.NSURLSessionTask
 import platform.Foundation.NSURLSessionTaskDelegateProtocol
+import platform.Foundation.NSURLErrorCancelled
+import platform.Foundation.appendData
 import platform.Foundation.dataTaskWithRequest
 import platform.Foundation.dataWithBytes
 import platform.Foundation.setHTTPBody
@@ -46,6 +54,84 @@ private class NoRedirectSessionDelegate : NSObject(), NSURLSessionTaskDelegatePr
         completionHandler: (NSURLRequest?) -> Unit,
     ) {
         completionHandler(null)
+    }
+}
+
+private class PrefixStreamDelegate(
+    private val maxBytes: Int,
+    private val followRedirects: Boolean,
+    private val onDone: (NSData?, NSURLResponse?, NSError?) -> Unit,
+) : NSObject(), NSURLSessionDataDelegateProtocol {
+
+    private val buffer = NSMutableData()
+    private var capturedResponse: NSURLResponse? = null
+    private var reachedLimit = false
+    private var finished = false
+
+    override fun URLSession(
+        session: NSURLSession,
+        task: NSURLSessionTask,
+        willPerformHTTPRedirection: NSHTTPURLResponse,
+        newRequest: NSURLRequest,
+        completionHandler: (NSURLRequest?) -> Unit,
+    ) {
+        completionHandler(if (followRedirects) newRequest else null)
+    }
+
+    override fun URLSession(
+        session: NSURLSession,
+        dataTask: NSURLSessionDataTask,
+        didReceiveResponse: NSURLResponse,
+        completionHandler: (NSURLSessionResponseDisposition) -> Unit,
+    ) {
+        capturedResponse = didReceiveResponse
+        if (maxBytes == 0) {
+            reachedLimit = true
+            completionHandler(NSURLSessionResponseCancel)
+        } else {
+            completionHandler(NSURLSessionResponseAllow)
+        }
+    }
+
+    override fun URLSession(
+        session: NSURLSession,
+        dataTask: NSURLSessionDataTask,
+        didReceiveData: NSData,
+    ) {
+        val current = buffer.length.toInt()
+        val remaining = maxBytes - current
+        if (remaining <= 0) {
+            reachedLimit = true
+            dataTask.cancel()
+            return
+        }
+        val incomingLen = didReceiveData.length.toInt()
+        if (incomingLen <= remaining) {
+            buffer.appendData(didReceiveData)
+        } else {
+            val slice = didReceiveData.toByteArray(limit = remaining)
+            buffer.appendData(slice.toNSData())
+        }
+        if (buffer.length.toInt() >= maxBytes) {
+            reachedLimit = true
+            dataTask.cancel()
+        }
+    }
+
+    override fun URLSession(
+        session: NSURLSession,
+        task: NSURLSessionTask,
+        didCompleteWithError: NSError?,
+    ) {
+        if (finished) return
+        finished = true
+        session.finishTasksAndInvalidate()
+        val effectiveError = if (reachedLimit && didCompleteWithError?.code == NSURLErrorCancelled) {
+            null
+        } else {
+            didCompleteWithError
+        }
+        onDone(buffer, capturedResponse ?: task.response, effectiveError)
     }
 }
 
@@ -79,9 +165,6 @@ actual object PlatformHttp {
         req.setHTTPMethod(request.method.uppercase())
         req.setHTTPShouldHandleCookies(false)
         val timeoutSec = maxOf(request.connectTimeoutMs, request.readTimeoutMs).coerceAtLeast(1_000L) / 1000.0
-        // NSMutableURLRequest.timeoutInterval is exposed as a read-only `val` by the K/N binding
-        // (the readwrite override lives on NSMutableURLRequest but the base property wins), so set it
-        // through KVC with an NSNumber, which is the documented way to feed a scalar property.
         req.setValue(NSNumber(double = timeoutSec), forKey = "timeoutInterval")
 
         var hasContentType = false
@@ -106,11 +189,10 @@ actual object PlatformHttp {
     ): PlatformHttpResponse {
         val httpResp = response as? NSHTTPURLResponse
             ?: throw HttpIoException("Non-HTTP response for $requestUrl")
-        val rawBytes = data?.toByteArray() ?: ByteArray(0)
-        val finalBytes = if (maxBodyBytes != null && maxBodyBytes >= 0 && rawBytes.size > maxBodyBytes) {
-            rawBytes.copyOf(maxBodyBytes)
+        val finalBytes = if (maxBodyBytes != null && maxBodyBytes >= 0) {
+            data?.toByteArray(limit = maxBodyBytes) ?: ByteArray(0)
         } else {
-            rawBytes
+            data?.toByteArray() ?: ByteArray(0)
         }
 
         val headerMap = LinkedHashMap<String, MutableList<String>>()
@@ -121,7 +203,6 @@ actual object PlatformHttp {
             headerMap.getOrPut(k) { mutableListOf() }.add(v)
         }
 
-        // Unfold combined Set-Cookie headers via Foundation's RFC-aware NSHTTPCookie parser
         val respUrl = httpResp.URL ?: NSURL.URLWithString(requestUrl)
         if (respUrl != null) {
             @Suppress("UNCHECKED_CAST")
@@ -147,17 +228,39 @@ actual object PlatformHttp {
             code = httpResp.statusCode.toInt(),
             body = finalBytes,
             headers = headerMap,
+            finalUrl = httpResp.URL?.absoluteString ?: requestUrl,
         )
     }
 
-    actual fun execute(request: PlatformHttpRequest): PlatformHttpResponse {
+    private fun launchRequest(
+        request: PlatformHttpRequest,
+        onCompletion: (NSData?, NSURLResponse?, NSError?) -> Unit,
+    ): NSURLSessionTask {
         val nsReq = buildUrlRequest(request)
+        val maxBytes = request.maxBodyBytes
+        if (maxBytes != null && maxBytes >= 0) {
+            val delegate = PrefixStreamDelegate(
+                maxBytes = maxBytes,
+                followRedirects = request.followRedirects,
+                onDone = onCompletion,
+            )
+            val streamingSession = NSURLSession.sessionWithConfiguration(
+                configuration = newBaseConfig(),
+                delegate = delegate,
+                delegateQueue = null,
+            )
+            return streamingSession.dataTaskWithRequest(nsReq)
+        }
         val session = if (request.followRedirects) defaultSession else noRedirectSession
+        return session.dataTaskWithRequest(nsReq, onCompletion)
+    }
+
+    actual fun execute(request: PlatformHttpRequest): PlatformHttpResponse {
         val sem = dispatch_semaphore_create(0)
         var outResp: PlatformHttpResponse? = null
         var outErr: Throwable? = null
 
-        val task = session.dataTaskWithRequest(nsReq) { data: NSData?, response: NSURLResponse?, error: NSError? ->
+        val task = launchRequest(request) { data: NSData?, response: NSURLResponse?, error: NSError? ->
             if (error != null) {
                 outErr = HttpIoException(error.localizedDescription)
             } else {
@@ -178,11 +281,9 @@ actual object PlatformHttp {
     }
 
     actual suspend fun executeSuspend(request: PlatformHttpRequest): PlatformHttpResponse {
-        val nsReq = buildUrlRequest(request)
-        val session = if (request.followRedirects) defaultSession else noRedirectSession
         return suspendCancellableCoroutine { cont ->
-            val task = session.dataTaskWithRequest(nsReq) { data: NSData?, response: NSURLResponse?, error: NSError? ->
-                if (!cont.isActive) return@dataTaskWithRequest
+            val task = launchRequest(request) { data: NSData?, response: NSURLResponse?, error: NSError? ->
+                if (!cont.isActive) return@launchRequest
                 if (error != null) {
                     cont.resumeWithException(HttpIoException(error.localizedDescription))
                 } else {
@@ -211,8 +312,9 @@ private fun ByteArray.toNSData(): NSData {
     }
 }
 
-private fun NSData.toByteArray(): ByteArray {
-    val len = length.toInt()
+private fun NSData.toByteArray(limit: Int? = null): ByteArray {
+    val fullLen = length.toInt()
+    val len = if (limit != null) minOf(fullLen, limit.coerceAtLeast(0)) else fullLen
     if (len <= 0) return ByteArray(0)
     val bytesPtr = bytes ?: return ByteArray(0)
     val out = ByteArray(len)
