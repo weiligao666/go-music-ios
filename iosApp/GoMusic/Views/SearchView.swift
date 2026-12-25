@@ -3,6 +3,7 @@ import SwiftUI
 struct SearchView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var downloads: DownloadManager
+    var onClose: (() -> Void)? = nil
 
     @State private var pastedLink = ""
     @State private var parsedLink: ParsedLinkDTO?
@@ -126,7 +127,18 @@ struct SearchView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Go Music")
+            .navigationTitle("搜索")
+            .toolbar {
+                if let onClose {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            onClose()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                    }
+                }
+            }
             .sheet(isPresented: $showParsedSheet) {
                 ParsedLinkSheet(parsed: parsedLink)
                     .environmentObject(store)
