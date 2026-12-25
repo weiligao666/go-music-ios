@@ -44,7 +44,7 @@ cd "D:\artical download\deepseek-harness\REA\go-music-ios"
 
 或者直接 `.\build-check.ps1`（它把 konan 重定向、单测、iOS 编译、klib 导出检查一次跑完）。
 
-- `:shared:jvmTest` → 58 个测试全绿（协议签名、解密、打标、备份、M3U8、登录判定、IosBridge JSON 契约）
+- `:shared:jvmTest` → 80 个测试全绿（协议签名、解密、打标、跨源无损、英文播客与 TED HLS/双语字幕、队列排序/本地音频删除、备份、M3U8、登录判定、IosBridge JSON 契约）
 - `:shared:compileKotlinIosArm64` → klib 编译通过（`klib dump-metadata` 能查到 `IosBridge` 的导出签名）
 - **出不了 ipa**：K/N 只到 klib，`linkReleaseFrameworkIosArm64` 需要 macOS 工具链（ld64 / Xcode SDK）
 
@@ -69,17 +69,15 @@ cd iosApp && xcodegen generate && open GoMusic.xcodeproj
 
 模拟器上跑就把 scheme 的 destination 换成 iPhone 模拟器；真机跑要在 Signing 里选自己的 Team。
 
-## 当前的边界
+## 当前版本（v1.8.9，与安卓 v1.8.9 对齐）
 
-已经能用的：搜索（多源交错合并）、单曲播放（解析地址 → 注入防盗链头 → AVPlayer）、歌词（LRC/YRC/QRC/KRC/酷我/汽水格式统一解析 + 当前行跟随）、收藏 / 自建歌单 / 最近播放、听歌时长本地统计、分享链接解析、平台登录（WKWebView 抓 HttpOnly cookie）、备份 JSON 导入导出。
-
-还没做的（M3 之后）：
-
-1. 边听边存（`StreamResourceLoader` 已经预留了落盘点，目前只转发不缓存）
-2. 后台下载队列 + 解密打标落盘（核心的 `decryptAndTag` 已通，缺的是 iOS 侧的 `URLSession` 后台会话与任务持久化）
-3. 画中画桌面歌词、`AVAudioEngine` 五段 EQ、AirPlay 细节
-4. 歌单 / 榜单 / 分类的完整界面（核心接口都在，缺页面）
-5. WebDAV 备份、iCloud 文件互通、App 图标切换
+- **12 平台解析修复 + 跨平台最高音质竞速换源 + CDN 容错 + 下载音质保护**（拦截试听/假无损小包、真实音质角标）
+- **英文播客音源 + Apple Podcasts 搜索 + RSS 永久订阅 + TED 官方 HLS 与双语 VTT 字幕 + 两阶段英译中双语歌词**
+- **疾风节拍（Pace）深浅色视觉主题 + Sonic Pulse 图标与动态矢量开屏 + 开屏结束自动播放**
+- **启动直达全屏播放页 + 右上角搜索直达 + 一键运动模式 + 4 标签底栏（发现 / 下载 / 音乐库 / 设置）**
+- **下载页双标签（本地音频 / 下载任务）**：扫描沙盒 `Documents/Music` 与 `Documents`，支持单曲与批量永久删除并联动清理播放队列/收藏/历史/歌单
+- **播放队列独立排序与手动调序**：支持 9 种一键排序与拖拽/置顶/上下移调序，仅作用于当前播放队列，不中断播放且不改动原歌单
+- **iOS 原生集成**：`AVAudioSession(.playback)` 后台播放与锁屏切歌、`URLSessionConfiguration.background` 后台下载与边听边存、WKWebView 内置登录、JSON 与 WebDAV 云同步
 
 ## 一些实现上的取舍
 

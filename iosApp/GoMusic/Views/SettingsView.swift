@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+/// 设置页（对齐安卓 v1.8.0 ~ v1.8.9，按 iOS 原生语义精简系统权限项）：
+/// - 外观与启动：浅色/深色/跟随系统主题、Sonic Pulse 声波开屏开关、开屏结束自动播放开关（v1.8.6）；
+/// - 音质与跨源：默认音质、Wi-Fi/蜂窝网络分离音质、自动跨平台升无损换源、本地已下载优先；
+/// - 后台下载与音质保护：允许下载试听片段开关（v1.8.7 默认关闭）、仅 Wi-Fi 下载、并发度、封面双语歌词打标；
+/// - 边听边存缓存管理、13 音源配置（含英文播客）、WKWebView 内置登录、JSON 备份与 WebDAV 云同步。
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
@@ -9,6 +14,7 @@ struct SettingsView: View {
     @State private var showBackupSheet = false
     @State private var restoreText: String = ""
     @State private var showRestoreSheet = false
+    @State private var showWebDavSheet = false
     @State private var cacheSizeBytes: Int64 = 0
     @State private var message: String?
 
@@ -17,7 +23,26 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("音质与播放") {
+                Section("外观与启动") {
+                    Picker("主题外观", selection: Binding(
+                        get: { store.themeMode.lowercased() },
+                        set: { store.updateSettings(["themeMode": $0]) }
+                    )) {
+                        Text("跟随系统").tag("system")
+                        Text("疾风浅色").tag("light")
+                        Text("深空深色").tag("dark")
+                    }
+                    Toggle("Sonic Pulse 矢量声波开屏", isOn: Binding(
+                        get: { store.splashAnimationEnabled },
+                        set: { store.setSplashAnimationEnabled($0) }
+                    ))
+                    Toggle("开屏结束后自动播放", isOn: Binding(
+                        get: { store.autoPlayOnLaunch },
+                        set: { store.updateSettings(["autoPlayOnLaunch": $0]) }
+                    ))
+                }
+
+                Section {
                     Picker("默认音质", selection: Binding(
                         get: { store.defaultQuality },
                         set: { store.setDefaultQuality($0) }
@@ -26,10 +51,79 @@ struct SettingsView: View {
                             Text(quality.label).tag(quality.id)
                         }
                     }
+
+                    Toggle("Wi-Fi 与蜂窝分别设置音质", isOn: Binding(
+                        get: { store.separateNetworkQuality },
+                        set: { store.updateSettings(["separateNetworkQuality": $0]) }
+                    ))
+
+                    if store.separateNetworkQuality {
+                        Picker("Wi-Fi 下音质", selection: Binding(
+                            get: { store.wifiQuality },
+                            set: { store.updateSettings(["wifiPlayQuality": $0]) }
+                        )) {
+                            ForEach(store.qualities.filter(\.userSelectable)) { quality in
+                                Text(quality.label).tag(quality.id)
+                            }
+                        }
+                        Picker("蜂窝移动网络音质", selection: Binding(
+                            get: { store.cellularQuality },
+                            set: { store.updateSettings(["cellularPlayQuality": $0]) }
+                        )) {
+                            ForEach(store.qualities.filter(\.userSelectable)) { quality in
+                                Text(quality.label).tag(quality.id)
+                            }
+                        }
+                    }
+
+                    Toggle("最高音质自动跨平台换源（无损竞速）", isOn: Binding(
+                        get: { store.autoSwitchSource },
+                        set: { store.updateSettings(["autoSwitchSource": $0]) }
+                    ))
+
                     Toggle("优先播放本地已下载歌曲（免流量）", isOn: Binding(
                         get: { store.preferLocalDownloadedPlayback },
                         set: { store.updateSettings(["preferLocalDownloadedPlayback": $0]) }
                     ))
+                } header: {
+                    Text("音质与跨源引擎")
+                } footer: {
+                    Text("开启跨平台换源后，若原平台仅返回 128k 或试听片段，核心会自动竞速其余 11 个音乐平台升级为无损/高品音质（播客与 B 站视频自动豁免）。")
+                }
+
+                Section {
+                    Toggle("允许下载试听片段（默认关闭以保护音质）", isOn: Binding(
+                        get: { store.allowPreviewDownload },
+                        set: { store.updateSettings(["allowPreviewDownload": $0]) }
+                    ))
+                    Toggle("仅在 Wi-Fi 下执行后台下载", isOn: Binding(
+                        get: { store.wifiOnlyDownload },
+                        set: { store.updateSettings(["wifiOnlyDownload": $0]) }
+                    ))
+                    Stepper(
+                        "最大同时下载数：\(store.maxConcurrentDownloads)",
+                        value: Binding(
+                            get: { store.maxConcurrentDownloads },
+                            set: { store.updateSettings(["maxConcurrentDownloads": $0]) }
+                        ),
+                        in: 1...5
+                    )
+                    Toggle("写入音频封面与双语内嵌歌词标签", isOn: Binding(
+                        get: { store.embedMetadata },
+                        set: { store.updateSettings(["embedMetadata": $0]) }
+                    ))
+                    Toggle("同时导出同名 .lrc 双语歌词文件", isOn: Binding(
+                        get: { store.exportLyricsLrc },
+                        set: { store.updateSettings(["exportLyricsLrc": $0]) }
+                    ))
+                    Toggle("跳过本地已存在的同名歌曲", isOn: Binding(
+                        get: { store.skipExistingFiles },
+                        set: { store.updateSettings(["skipExistingFiles": $0]) }
+                    ))
+                } header: {
+                    Text("后台下载与音质保护")
+                } footer: {
+                    Text("下载文件保存在「文件 → 我的 iPhone → Go Music → Music」，自动拦截异常损坏小包与试听片段，支持主备 CDN 容错、咪咕/汽水加密流解密与 ID3/FLAC/M4A 打标。")
                 }
 
                 Section {
@@ -62,39 +156,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("边听边存")
-                } footer: {
-                    Text("在线听歌时自动把音频分片写入本地缓存池，超过上限按最近最少播放（LRU）自动清理；已缓存完的歌曲点下载会直接秒拷打标。")
-                }
-
-                Section {
-                    Toggle("仅在 Wi-Fi 下执行后台下载", isOn: Binding(
-                        get: { store.wifiOnlyDownload },
-                        set: { store.updateSettings(["wifiOnlyDownload": $0]) }
-                    ))
-                    Stepper(
-                        "最大同时下载数：\(store.maxConcurrentDownloads)",
-                        value: Binding(
-                            get: { store.maxConcurrentDownloads },
-                            set: { store.updateSettings(["maxConcurrentDownloads": $0]) }
-                        ),
-                        in: 1...5
-                    )
-                    Toggle("写入音频封面与内嵌歌词标签", isOn: Binding(
-                        get: { store.embedMetadata },
-                        set: { store.updateSettings(["embedMetadata": $0]) }
-                    ))
-                    Toggle("同时导出同名 .lrc 歌词文件", isOn: Binding(
-                        get: { store.exportLyricsLrc },
-                        set: { store.updateSettings(["exportLyricsLrc": $0]) }
-                    ))
-                    Toggle("跳过本地已存在的同名歌曲", isOn: Binding(
-                        get: { store.skipExistingFiles },
-                        set: { store.updateSettings(["skipExistingFiles": $0]) }
-                    ))
-                } header: {
-                    Text("后台下载与打标")
-                } footer: {
-                    Text("下载文件保存在「文件 → 我的 iPhone → Go Music → Music」，支持 MP3(ID3v2.3)、FLAC(Vorbis+Picture)、M4A(ilst) 标签与咪咕/汽水加密流自动解密。")
                 }
 
                 Section {
@@ -103,16 +164,14 @@ struct SettingsView: View {
                             get: { store.enabledSourceIds.contains(source.id) },
                             set: { store.setSourceEnabled(source.id, enabled: $0) }
                         )) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                SourcePill(sourceId: source.id, compact: true)
                                 Text(source.name)
-                                Text(source.short).font(.caption2).foregroundStyle(.secondary)
                             }
                         }
                     }
                 } header: {
-                    Text("搜索源")
-                } footer: {
-                    Text("每次搜索按顺序向每个源各取一批结果再交错合并，源越多越慢。")
+                    Text("默认搜索音源（含英文播客）")
                 }
 
                 Section {
@@ -136,12 +195,17 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("登录")
+                    Text("平台内置网页登录")
                 } footer: {
-                    Text("登录页跑在应用内的 WKWebView 里，只把 cookie 存进本机沙盒，不上传任何服务器。")
+                    Text("登录页运行在应用内 WKWebView，仅把 Cookie 保存在本机沙盒内，不上传任何第三方服务器。")
                 }
 
-                Section("数据") {
+                Section("数据同步与统计") {
+                    Button {
+                        showWebDavSheet = true
+                    } label: {
+                        Label("WebDAV 云端备份与恢复", systemImage: "icloud.and.arrow.up")
+                    }
                     Button {
                         backupJson = (try? store.core.exportBackup(includeSensitive: true)) ?? ""
                         showBackupSheet = true
@@ -162,21 +226,10 @@ struct SettingsView: View {
                 }
 
                 Section("关于") {
-                    HStack {
-                        Text("版本")
-                        Spacer()
-                        Text("1.0.0 (M3)").foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text("共享核心")
-                        Spacer()
-                        Text("GoMusicCore (KMP)").foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text("下载目录")
-                        Spacer()
-                        Text("Documents/Music").foregroundStyle(.secondary)
-                    }
+                    LabeledContent("版本", value: "1.8.9 (iOS)")
+                    LabeledContent("包名", value: "com.gomusic.ios")
+                    LabeledContent("共享核心", value: "GoMusicCore (KMP v1.8.9)")
+                    LabeledContent("下载目录", value: "Documents/Music")
                 }
 
                 if let message {
@@ -190,6 +243,10 @@ struct SettingsView: View {
                     store.setCookie(sourceId: source.id, cookie: cookieHeader)
                     store.reloadLibrary()
                 }
+            }
+            .sheet(isPresented: $showWebDavSheet) {
+                WebDavSyncSheet()
+                    .environmentObject(store)
             }
             .sheet(isPresented: $showBackupSheet) {
                 NavigationStack {
@@ -236,7 +293,7 @@ struct SettingsView: View {
                             Button("恢复") {
                                 do {
                                     let summary = try store.core.restoreBackup(restoreText, overwrite: false, restoreCookies: true)
-                                    message = "已恢复 \(summary.favoritesCount) 首收藏 / \(summary.collectionsCount) 个歌单"
+                                    message = "已恢复 \(summary.favoritesCount) 首收藏 / \(summary.collectionsCount) 个歌单 / \(summary.boundPlaylistsCount) 个订阅"
                                     store.reloadLibrary()
                                     showRestoreSheet = false
                                 } catch {
@@ -265,25 +322,146 @@ struct SettingsView: View {
     }
 }
 
+private struct WebDavSyncSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var url: String = ""
+    @State private var username: String = ""
+    @State private var password: String = ""
+    @State private var remoteDir: String = "GoMusic"
+    @State private var includeSensitive = true
+    @State private var busy = false
+    @State private var statusText: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("WebDAV 服务器配置") {
+                    TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $url)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("应用密码", text: $password)
+                    TextField("远程子目录", text: $remoteDir)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Toggle("包含平台登录 Cookie", isOn: $includeSensitive)
+                }
+
+                Section("同步操作") {
+                    Button {
+                        saveConfig()
+                        Task {
+                            busy = true
+                            defer { busy = false }
+                            do {
+                                let msg = try await store.core.webDavUpload(includeSensitive: includeSensitive)
+                                statusText = msg
+                            } catch {
+                                statusText = "上传失败：\(error.localizedDescription)"
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Label("保存配置并上传备份", systemImage: "icloud.and.arrow.up")
+                            Spacer()
+                            if busy { ProgressView().scaleEffect(0.8) }
+                        }
+                    }
+                    .disabled(busy || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        saveConfig()
+                        Task {
+                            busy = true
+                            defer { busy = false }
+                            do {
+                                let summary = try await store.core.webDavRestore(overwrite: false, restoreCookies: includeSensitive)
+                                store.reloadLibrary()
+                                statusText = "已合并恢复 \(summary.favoritesCount) 首收藏 / \(summary.collectionsCount) 个歌单 / \(summary.boundPlaylistsCount) 个订阅"
+                            } catch {
+                                statusText = "恢复失败：\(error.localizedDescription)"
+                            }
+                        }
+                    } label: {
+                        Label("从 WebDAV 合并恢复", systemImage: "icloud.and.arrow.down")
+                    }
+                    .disabled(busy || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let statusText {
+                    Section {
+                        Text(statusText).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("WebDAV 云同步")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        saveConfig()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                let dav = (store.settings["webDav"] as? [String: Any]) ?? [:]
+                url = (dav["url"] as? String) ?? ""
+                username = (dav["username"] as? String) ?? ""
+                password = (dav["password"] as? String) ?? ""
+                let dir = (dav["remoteDir"] as? String) ?? ""
+                remoteDir = dir.isEmpty ? "GoMusic" : dir
+            }
+        }
+    }
+
+    private func saveConfig() {
+        var dav: [String: Any] = (store.settings["webDav"] as? [String: Any]) ?? [:]
+        let cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        dav["enabled"] = !cleanUrl.isEmpty
+        dav["url"] = cleanUrl
+        dav["username"] = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !password.isEmpty {
+            dav["password"] = password
+        }
+        dav["remoteDir"] = remoteDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.updateSettings(["webDav": dav])
+    }
+}
+
 struct ListenStatsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var syncing = false
+    @State private var syncedStats: [ListenStatDTO] = []
 
     var body: some View {
         List {
-            Section("本地") {
+            Section("本地统计") {
                 LabeledContent("本地累计", value: formatSeconds(store.listeningStats["localTotalSeconds"]))
-                LabeledContent("今日", value: formatSeconds(store.listeningStats["todayLocalSeconds"]))
+                LabeledContent("今日收听", value: formatSeconds(store.listeningStats["todayLocalSeconds"]))
             }
-            Section("平台") {
+            Section("平台统计") {
                 ForEach(store.sources.filter { ["netease", "qq", "kugou", "kuwo"].contains($0.id) }) { source in
-                    LabeledContent(source.name, value: "—")
+                    let stat = syncedStats.first { $0.sourceId == source.id }
+                    LabeledContent(source.name) {
+                        if let stat, stat.syncedSeconds > 0 {
+                            Text(formatSeconds(stat.syncedSeconds))
+                        } else if let stat, !stat.message.isEmpty {
+                            Text(stat.message).font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            Text("—").foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             Button {
                 syncing = true
                 Task {
-                    _ = try? await store.core.syncListenStats()
+                    syncedStats = (try? await store.core.syncListenStats()) ?? []
                     store.reloadLibrary()
                     syncing = false
                 }

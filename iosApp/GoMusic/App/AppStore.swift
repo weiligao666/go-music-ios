@@ -126,11 +126,11 @@ final class AppStore: ObservableObject {
     }
 
     var wifiQuality: String {
-        (settings["wifiQuality"] as? String) ?? "flac"
+        (settings["wifiPlayQuality"] as? String) ?? "flac"
     }
 
     var cellularQuality: String {
-        (settings["cellularQuality"] as? String) ?? "320"
+        (settings["cellularPlayQuality"] as? String) ?? "320"
     }
 
     var autoSwitchSource: Bool {
@@ -146,7 +146,13 @@ final class AppStore: ObservableObject {
     }
 
     var splashAnimationEnabled: Bool {
-        (settings["splashAnimationEnabled"] as? Bool) ?? true
+        if UserDefaults.standard.object(forKey: "gm_splash_enabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "gm_splash_enabled")
+    }
+
+    func setSplashAnimationEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "gm_splash_enabled")
+        objectWillChange.send()
     }
 
     var themeMode: String {
